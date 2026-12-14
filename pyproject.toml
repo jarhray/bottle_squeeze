@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bottle-squeeze-sim2real"
+version = "2.0.0"
+description = "Franka FR3 + Inspiring RH5DG2 Soft-Bottle Autonomous Pickup & Closed-Loop Coating Sim-to-Real Stack"
+readme = "README.md"
+requires-python = ">=3.10,<3.12"
+dependencies = [
+    "numpy>=1.24,<2.0",
+    "scipy>=1.10",
+    "mujoco>=3.1.0,<3.4",
+    "torch>=2.1.0",
+    "Pillow>=9.0",
+    "matplotlib>=3.7",
+    "franky-control>=2.0.0",
+]
+
+[project.optional-dependencies]
+realsense = ["pyrealsense2>=2.54"]
+
+[tool.setuptools.packages.find]
+include = ["bottle_squeeze_research*"]

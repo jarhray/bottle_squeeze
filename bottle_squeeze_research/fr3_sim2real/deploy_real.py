@@ -1,0 +1,433 @@
+"""
+Unified One-Command Sim / Dry-Run / Real-Robot Deployment Runner for FR3 + RH5DG2 Bottle Coating.
+
+Runs the EXACT SAME `Sim2RealBottlePolicy` across all 3 execution modes:
+  1. `--mode sim`     : Full 7-DoF FR3 + 13-DoF RH5DG2 MuJoCo simulation (optional `--view` 3D viewer)
+  2. `--mode dry-run` : Full real-hardware contract validator (`franky.Affine`, `registers.hpp` int16
+                        encoding, FR3 feedback-gap safety gate, telemetry recording) without hardware
+  3. `--mode live`    : Direct real Franka FR3 (`--fr3-ip`) + real RH5DG2 (`ROS 2 /inspire/right`)
+
+Examples:
+  # 1. Watch trained Sim-to-Real policy in live 3D MuJoCo viewer:
+  python3 -m bottle_squeeze_research.fr3_sim2real.deploy_real --mode sim --view --fill 0.35
+
+  # 2. Validate exact hardware contract & safety checks offline (no robot needed):
+  python3 -m bottle_squeeze_research.fr3_sim2real.deploy_real --mode dry-run --fill 0.50 --record /tmp/dry_run.npz
+
+  # 3. Deploy directly on REAL Franka FR3 + REAL RH5DG2 right hand:
+  python3 -m bottle_squeeze_research.fr3_sim2real.deploy_real --mode live \
+      --fr3-ip 172.16.0.2 --fr3-control-mode cartesian_impedance \
+      --auto-approach --record recordings/real_bottle_run1.npz
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import numpy as np
+
+from .config import DEFAULT_WORKCELL_CONFIG, WorkcellConfig
+from .fr3_rh5dg2_scene import DomainRandomizationConfig, MuJoCoFR3RH5DG2Backend
+from .policies import PickAndCoatBottlePolicy, Sim2RealBottlePolicy
+from .real_backend import DryRunHardwareBackend, HardwareSafetyError, RealFR3RH5DG2Backend
+from .robot_interface import RH5DG2JointMapper
+from .third_person_perception import render_detection_overlay
+
+
+def run_episode(
+    backend,
+    policy: Sim2RealBottlePolicy | PickAndCoatBottlePolicy,
+    cfg: WorkcellConfig,
+    max_steps: int = 440,
+    init_fill_prior: float = 0.50,
+    realtime: bool = False,
+    viewer=None,
+    verbose: bool = True,
+) -> Dict[str, np.ndarray]:
+    """Execute one complete episode (either full autonomous pick-flip-weigh-coat-return or in-hand coat)."""
+    dt = 1.0 / float(cfg.policy_hz)
+    mapper = RH5DG2JointMapper(cfg.side)
+    policy.reset(init_fill_prior=init_fill_prior)
+    obs = backend.get_observation()
+
+    logs: Dict[str, List] = {
+        "t": [],
+        "phase": [],
+        "q_arm": [],
+        "q_arm_target": [],
+        "ee_pos_m": [],
+        "ee_wrench_ext": [],
+        "q_hand_rad": [],
+        "q_hand_target_rad": [],
+        "q_hand_target_raw": [],
+        "touch_normal_n": [],
+        "touch_tangential_n": [],
+        "palm_normal_n": [],
+        "hold_level": [],
+        "squeeze_level": [],
+        "arm_speed_m_s": [],
+        "est_p_kpa": [],
+        "est_flow_ml_s": [],
+        "est_fill_ratio": [],
+        "est_viscosity_scale": [],
+        "s_arc_mm": [],
+        "det_x_mm": [],
+        "det_y_mm": [],
+        "grasp_verified": [],
+        # Optional simulation ground-truth (NaN on real hardware)
+        "true_p_kpa": [],
+        "true_flow_ml_s": [],
+        "true_fill_ratio": [],
+        "true_bead_width_mm": [],
+        "true_rel_tilt_deg": [],
+        "true_nozzle_pos_m": [],
+        "true_pending_drool_ml": [],
+    }
+
+    stop_flag = {"requested": False}
+
+    def _handle_sigint(signum, frame):
+        stop_flag["requested"] = True
+
+    old_handler = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, _handle_sigint)
+
+    try:
+        for step in range(max_steps):
+            if stop_flag["requested"]:
+                if verbose:
+                    print("\n[Runner] Interrupt received -> initiating safe stop!", flush=True)
+                break
+            if viewer is not None and not viewer.is_running():
+                break
+
+            t0 = time.perf_counter()
+            act = policy.act(obs)
+            raw_cmd, _ = mapper.rad_to_raw(act.q_hand_target_rad, skip_mask=act.hand_skip_mask, clamp=True)
+            backend.send_action(act)
+            obs = backend.get_observation()
+
+            if viewer is not None:
+                viewer.sync()
+
+            # Read ground truth if running in sim or dry-run
+            sim_ref = backend if isinstance(backend, MuJoCoFR3RH5DG2Backend) else getattr(backend, "sim", None)
+            if sim_ref is not None:
+                priv = sim_ref.get_privileged_state()
+                t_p = float(priv["p_kpa"])
+                t_q = float(priv["flow_ml_s"])
+                t_f = float(priv["fill_ratio"])
+                t_w = float(priv["bead_width_mm"])
+                t_tilt = float(priv["rel_tilt_deg"])
+                t_nz = np.asarray(priv["nozzle_pos_m"], dtype=np.float64)
+                t_dr = float(priv["pending_drool_ml"])
+            else:
+                t_p = t_q = t_f = t_w = t_tilt = t_dr = float("nan")
+                t_nz = np.full(3, np.nan, dtype=np.float64)
+
+            logs["t"].append(obs.timestamp_s)
+            logs["phase"].append(act.phase)
+            logs["q_arm"].append(obs.q_arm.copy())
+            logs["q_arm_target"].append(act.q_arm_target.copy())
+            logs["ee_pos_m"].append(obs.ee_pos_m.copy())
+            logs["ee_wrench_ext"].append(obs.ee_wrench_ext_n_nm.copy())
+            logs["q_hand_rad"].append(obs.q_hand_rad.copy())
+            logs["q_hand_target_rad"].append(act.q_hand_target_rad.copy())
+            logs["q_hand_target_raw"].append(raw_cmd.copy())
+            logs["touch_normal_n"].append(obs.touch_normal_n.copy())
+            logs["touch_tangential_n"].append(obs.touch_tangential_n.copy())
+            logs["palm_normal_n"].append(obs.palm_normal_n.copy())
+            logs["hold_level"].append(act.hold_level)
+            logs["squeeze_level"].append(act.squeeze_level)
+            logs["arm_speed_m_s"].append(act.arm_speed_m_s)
+            logs["est_p_kpa"].append(act.est_p_kpa)
+            logs["est_flow_ml_s"].append(act.est_flow_ml_s)
+            logs["est_fill_ratio"].append(act.est_fill_ratio)
+            logs["est_viscosity_scale"].append(act.est_viscosity_scale)
+            logs["s_arc_mm"].append(float(act.extra.get("s_arc_mm", 0.0)))
+            logs["det_x_mm"].append(float(act.extra.get("det_x_mm", float("nan"))))
+            logs["det_y_mm"].append(float(act.extra.get("det_y_mm", float("nan"))))
+            logs["grasp_verified"].append(float(act.extra.get("grasp_verified", float("nan"))))
+            logs["true_p_kpa"].append(t_p)
+            logs["true_flow_ml_s"].append(t_q)
+            logs["true_fill_ratio"].append(t_f)
+            logs["true_bead_width_mm"].append(t_w)
+            logs["true_rel_tilt_deg"].append(t_tilt)
+            logs["true_nozzle_pos_m"].append(t_nz)
+            logs["true_pending_drool_ml"].append(t_dr)
+
+            if verbose and (step % 5 == 0 or policy.is_done):
+                gt_str = f" | true_w={t_w:4.1f}mm P={t_p:+4.2f}kPa" if not math.isnan(t_w) else ""
+                print(
+                    f"\r  t={obs.timestamp_s:5.2f}s [{act.phase:14s}] s={act.extra.get('s_arc_mm', 0.0):5.1f}mm | "
+                    f"sqz={act.squeeze_level:+.2f} | est_fill={act.est_fill_ratio*100:4.1f}% "
+                    f"est_P={act.est_p_kpa:+4.2f}kPa est_Q={act.est_flow_ml_s:.2f}mL/s{gt_str}   ",
+                    end="",
+                    flush=True,
+                )
+
+            if policy.is_done:
+                break
+
+            if realtime:
+                rem = dt - (time.perf_counter() - t0)
+                if rem > 0:
+                    time.sleep(rem)
+    finally:
+        signal.signal(signal.SIGINT, old_handler)
+        if verbose:
+            print()
+
+    out: Dict[str, np.ndarray] = {}
+    for k, v in logs.items():
+        if k == "phase":
+            out[k] = np.array(v, dtype=object)
+        else:
+            out[k] = np.asarray(v)
+    return out
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Unified FR3 + RH5DG2 Soft Bottle Sim-to-Real Runner")
+    parser.add_argument("--mode", choices=("sim", "dry-run", "live"), default="sim")
+    parser.add_argument(
+        "--start-mode",
+        choices=("table_upright", "in_hand"),
+        default="table_upright",
+        help="table_upright: autonomous third-person RGB-D pickup + 180-deg flip + weigh + coat (default); in_hand: bottle pre-held",
+    )
+    parser.add_argument("--return-bottle", action="store_true", help="After coating & suck-back, flip bottle upright and place back on table")
+    parser.add_argument("--config", type=Path, default=DEFAULT_WORKCELL_CONFIG)
+    parser.add_argument(
+        "--policy",
+        choices=("sim2real_neural", "physics_adaptive", "reactive_tactile", "open_loop"),
+        default="sim2real_neural",
+    )
+    parser.add_argument("--checkpoint", type=str, default=None, help="Path to trained .pt policy checkpoint")
+    parser.add_argument("--no-camera", action="store_true", help="Disable delayed overhead camera adaptation (tactile + weighing only)")
+    parser.add_argument("--no-weighing", action="store_true", help="Skip hover weighing phase and use --init-fill prior")
+    parser.add_argument("--init-fill", type=float, default=0.50, help="Prior fill ratio if --no-weighing is set")
+    parser.add_argument("--max-steps", type=int, default=None, help="Override max control ticks @ 20 Hz")
+    parser.add_argument("--save-detect-overlay", type=Path, default=None, help="Save third-person RGB-D bottle detection verification PNG")
+
+    # Simulation / Dry-run specific options
+    parser.add_argument("--fill", type=float, default=0.45, help="Simulated bottle initial fill ratio (0.20..0.85)")
+    parser.add_argument("--viscosity", type=float, default=1.0, help="Simulated fluid viscosity multiplier (0.7..1.6)")
+    parser.add_argument("--wall-stiffness", type=float, default=1.0, help="Simulated wall stiffness multiplier (0.6..2.0)")
+    parser.add_argument("--bottle-xy", type=float, nargs=2, default=None, metavar=("X", "Y"), help="Simulated tabletop bottle XY (m)")
+    parser.add_argument("--bottle-yaw", type=float, default=None, help="Simulated tabletop bottle yaw (rad)")
+    parser.add_argument("--dr", action="store_true", help="Enable sensor noise/bias/latency + coarse camera extrinsic noise in sim mode")
+    parser.add_argument("--view", action="store_true", help="Launch live interactive 3D MuJoCo viewer (--mode sim)")
+
+    # Live real-hardware options
+    parser.add_argument("--fr3-ip", type=str, default=None, help="Real Franka FR3 FCI IP address (required for --mode live)")
+    parser.add_argument(
+        "--fr3-control-mode",
+        choices=("cartesian_impedance", "cartesian", "joint"),
+        default="cartesian_impedance",
+        help="franky arm control mode on real FR3 (default: cartesian_impedance)",
+    )
+    parser.add_argument("--dynamics", type=float, default=None, help="Override franky relative_dynamics_factor (default 0.06)")
+    parser.add_argument("--auto-approach", action="store_true", help="Allow slow supervised move to start/scan pose on live FR3")
+    parser.add_argument("--tare-empty", action="store_true", help="Sample empty-hand FR3 wrench tare before pickup/insert")
+    parser.add_argument("--camera-width-topic", type=str, default="/bottle_vision/bead_width_mm")
+    parser.add_argument("--record", type=Path, default=None, help="Save full episode telemetry (.npz) for replay / real-to-sim calibration")
+
+    args = parser.parse_args(argv)
+    cfg = WorkcellConfig.load(args.config)
+    if args.dynamics is not None:
+        cfg.fr3_relative_dynamics = float(args.dynamics)
+
+    if args.max_steps is not None:
+        max_steps = int(args.max_steps)
+    elif args.start_mode == "table_upright":
+        max_steps = 640 if args.return_bottle else 480
+    else:
+        max_steps = 260
+
+    backend = None
+    try:
+        if args.mode == "sim":
+            backend = MuJoCoFR3RH5DG2Backend(
+                cfg=cfg,
+                fill_ratio=args.fill,
+                viscosity_scale=args.viscosity,
+                wall_stiffness_scale=args.wall_stiffness,
+                dr_cfg=DomainRandomizationConfig(enabled=args.dr),
+                enable_camera=not args.no_camera,
+                update_visuals=True,
+                start_mode=args.start_mode,
+                bottle_pickup_xy=args.bottle_xy,
+            )
+            if args.bottle_yaw is not None or args.bottle_xy is not None:
+                backend.reset(
+                    fill_ratio=args.fill,
+                    viscosity_scale=args.viscosity,
+                    wall_stiffness_scale=args.wall_stiffness,
+                    start_mode=args.start_mode,
+                    bottle_pickup_xy=args.bottle_xy,
+                    bottle_yaw_rad=args.bottle_yaw,
+                )
+            if args.save_detect_overlay is not None and args.start_mode == "table_upright":
+                from PIL import Image
+
+                obs0 = backend.get_observation()
+                if obs0.third_person_rgb is not None and obs0.bottle_detection is not None:
+                    args.save_detect_overlay.parent.mkdir(parents=True, exist_ok=True)
+                    ov = render_detection_overlay(obs0.third_person_rgb, obs0.bottle_detection, backend.tp_calib, cfg)
+                    Image.fromarray(ov).save(args.save_detect_overlay)
+                    print(f"[ThirdPersonCam] Saved detection verification overlay -> {args.save_detect_overlay}", flush=True)
+            kin = backend.kin
+        elif args.mode == "dry-run":
+            backend = DryRunHardwareBackend(
+                cfg=cfg,
+                fill_ratio=args.fill,
+                viscosity_scale=args.viscosity,
+                wall_stiffness_scale=args.wall_stiffness,
+                start_mode=args.start_mode,
+                bottle_pickup_xy=tuple(args.bottle_xy) if args.bottle_xy is not None else None,
+                bottle_yaw_rad=args.bottle_yaw,
+                enable_dr=True,
+                save_detect_overlay=args.save_detect_overlay,
+            )
+            kin = backend.kin
+        else:
+            if not args.fr3_ip:
+                parser.error("--mode live requires --fr3-ip <FR3_FCI_IP>")
+            backend = RealFR3RH5DG2Backend(
+                cfg=cfg,
+                fr3_ip=args.fr3_ip,
+                fr3_control_mode=args.fr3_control_mode,
+                start_mode=args.start_mode,
+                camera_width_topic=None if args.no_camera else args.camera_width_topic,
+                enable_third_person_camera=(args.start_mode == "table_upright" or not args.no_camera),
+                save_detect_overlay=args.save_detect_overlay,
+                auto_approach=args.auto_approach,
+            )
+            backend.wait_until_ready(timeout_s=8.0)
+            if args.tare_empty:
+                tare_n = backend.tare_empty_hand(duration_s=0.6)
+                if args.start_mode == "in_hand":
+                    print(f"[Live] Empty-hand FR3 vertical force tare = {tare_n:+.3f} N. Insert bottle and press Enter...", flush=True)
+                    input()
+                else:
+                    print(f"[Live] Empty-hand FR3 vertical force tare = {tare_n:+.3f} N (ready for autonomous pickup!)", flush=True)
+            backend.move_to_start_pose_safely()
+            kin = backend.kin
+
+        if args.start_mode == "table_upright":
+            policy = PickAndCoatBottlePolicy(
+                cfg=cfg,
+                kin=kin,
+                coat_mode=args.policy,
+                checkpoint_path=args.checkpoint,
+                device="cpu",
+                enable_weighing=not args.no_weighing,
+                enable_camera_adapt=not args.no_camera,
+                return_bottle_after_coat=args.return_bottle,
+            )
+        else:
+            policy = Sim2RealBottlePolicy(
+                cfg=cfg,
+                kin=kin,
+                mode=args.policy,
+                checkpoint_path=args.checkpoint,
+                device="cpu",
+                enable_weighing=not args.no_weighing,
+                enable_camera_adapt=not args.no_camera,
+            )
+
+        print(
+            f"[Deploy] mode={args.mode} | start_mode={args.start_mode} | policy={policy.mode} | rate={cfg.policy_hz:.0f} Hz | "
+            f"camera_adapt={not args.no_camera} | weighing={not args.no_weighing} | return_bottle={args.return_bottle}",
+            flush=True,
+        )
+
+        if args.mode == "sim" and args.view:
+            from mujoco import viewer as mj_viewer
+
+            with mj_viewer.launch_passive(backend.model, backend.data) as viewer:
+                viewer.cam.lookat[:] = [0.54, -0.10, 0.16]
+                viewer.cam.distance = 1.15
+                viewer.cam.azimuth = 132
+                viewer.cam.elevation = -24
+                logs = run_episode(
+                    backend,
+                    policy,
+                    cfg,
+                    max_steps=max_steps,
+                    init_fill_prior=args.init_fill,
+                    realtime=True,
+                    viewer=viewer,
+                    verbose=True,
+                )
+                # Hold final view briefly so user can inspect finished bead
+                t_end = time.perf_counter() + 2.5
+                while viewer.is_running() and time.perf_counter() < t_end:
+                    viewer.sync()
+                    time.sleep(0.02)
+        else:
+            logs = run_episode(
+                backend,
+                policy,
+                cfg,
+                max_steps=max_steps,
+                init_fill_prior=args.init_fill,
+                realtime=(args.mode == "live"),
+                verbose=True,
+            )
+
+        # Print episode summary
+        if isinstance(policy, PickAndCoatBottlePolicy):
+            print(
+                f"[Pickup] Detected Bottle XY=({policy.detected_xy[0]*1000:.1f}, {policy.detected_xy[1]*1000:.1f}) mm | "
+                f"Upright={policy.detected_upright} | Tactile Grasp Verified={policy.grasp_verified}"
+            )
+        phases = logs["phase"]
+        act_mask = (phases == "COAT_ACTIVE") & (logs["arm_speed_m_s"] > 0.002)
+        if np.any(act_mask) and not np.all(np.isnan(logs["true_bead_width_mm"][act_mask])):
+            w = logs["true_bead_width_mm"][act_mask]
+            mae = float(np.mean(np.abs(w - cfg.target_bead_width_mm)))
+            pass_r = float(100.0 * np.mean(np.abs(w - cfg.target_bead_width_mm) <= 0.20 * cfg.target_bead_width_mm))
+            post_mask = phases == "SUCKBACK_LIFT"
+            drool_ul = float(
+                np.sum(logs["true_flow_ml_s"][post_mask]) * (1.0 / cfg.policy_hz) * 1000.0
+                + (logs["true_pending_drool_ml"][-1] if len(logs["true_pending_drool_ml"]) else 0.0) * 1000.0
+            )
+            coat_tilt_deg = float(np.nanmax(logs["true_rel_tilt_deg"][act_mask]))
+            print(
+                f"[Summary] MAE={mae:.2f} mm | ±20% Pass={pass_r:.1f}% | "
+                f"End Drool={drool_ul:.1f} uL | Coat Max Rel Tilt={coat_tilt_deg:.1f} deg | "
+                f"Weighing Init Fill={policy.est_fill_init*100:.1f}%"
+            )
+        if isinstance(backend, DryRunHardwareBackend):
+            print(
+                f"[Dry-Run Contract Check] ticks={backend.step_count} | franky.Affine verified={backend.affines_verified} | "
+                f"RH5DG2 clamped_channels={backend.clamped_count} (expect 0!)"
+            )
+
+        if args.record is not None:
+            args.record.parent.mkdir(parents=True, exist_ok=True)
+            save_dict = {k: (v.astype(str) if k == "phase" else v) for k, v in logs.items()}
+            np.savez_compressed(args.record, **save_dict)
+            print(f"[Recorded] Saved telemetry -> {args.record}")
+        return 0
+    except HardwareSafetyError as exc:
+        print(f"[SAFETY STOP] {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if backend is not None:
+            backend.stop()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,9 @@
+# Core Sim-to-Real & Real-Robot Dependencies for Ubuntu 22.04 + ROS 2 Humble (Python 3.10)
+# Pin numpy<2.0 to remain 100% ABI-compatible with Ubuntu 22.04 ROS 2 Humble & system scientific libs.
+numpy>=1.24,<2.0
+scipy>=1.10,<1.15
+mujoco>=3.1.0,<3.4
+Pillow>=9.0
+matplotlib>=3.7,<3.10
+franky-control>=2.0.0
+# PyTorch is installed via scripts/setup_ubuntu22_humble.sh (CPU wheel by default for fast, safe RT-kernel deployment; pass --cuda for GPU).

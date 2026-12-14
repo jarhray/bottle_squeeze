@@ -638,6 +638,7 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
         self.base_geom_friction = self.model.geom_friction.copy()
         self.base_actuator_forcerange = self.model.actuator_forcerange.copy()
         self.base_actuator_gainprm = self.model.actuator_gainprm.copy()
+        self.base_actuator_biasprm = self.model.actuator_biasprm.copy()
         self.n_substeps = max(1, int(round(self.control_dt / float(self.model.opt.timestep))))
 
         # Joint & actuator indices
@@ -857,9 +858,11 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
             tq_scale = float(self.rng.uniform(*self.dr.hand_torque_scale_range))
             self.model.actuator_forcerange[:] = self.base_actuator_forcerange
             self.model.actuator_gainprm[:] = self.base_actuator_gainprm
+            self.model.actuator_biasprm[:] = self.base_actuator_biasprm
             for aid in self.hand_act_ids:
                 self.model.actuator_forcerange[aid] = self.base_actuator_forcerange[aid] * tq_scale
                 self.model.actuator_gainprm[aid, 0] = self.base_actuator_gainprm[aid, 0] * tq_scale
+                self.model.actuator_biasprm[aid, 1] = self.base_actuator_biasprm[aid, 1] * tq_scale
             # Perturb assumed third-person camera extrinsics to simulate coarse tripod calibration!
             pos_noise = (
                 np.asarray(self.dr.forced_cam_extrinsic_pos_m, dtype=np.float64)
@@ -891,6 +894,7 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
             self.model.geom_friction[:] = self.base_geom_friction
             self.model.actuator_forcerange[:] = self.base_actuator_forcerange
             self.model.actuator_gainprm[:] = self.base_actuator_gainprm
+            self.model.actuator_biasprm[:] = self.base_actuator_biasprm
             self.tp_calib = get_third_person_calibration(self.cfg)
         self.tp_detector = ThirdPersonBottleDetector(self.cfg, self.tp_calib)
 
@@ -1294,7 +1298,10 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
 
         # When transitioning out of WEIGH_HOVER into DESCEND_ALIGN/PRE_PRESSURIZE after tabletop pickup,
         # record passive belly indentation baseline & upright-settled reference quat cleanly once!
-        if not self._panel_baseline_locked_post_grasp and act_use.phase in ("DESCEND_ALIGN", "PRE_PRESSURIZE"):
+        if not self._panel_baseline_locked_post_grasp and (
+            action.phase in ("DESCEND_ALIGN", "PRE_PRESSURIZE")
+            or act_use.phase in ("DESCEND_ALIGN", "PRE_PRESSURIZE")
+        ):
             self.panel_baseline = np.array(
                 [max(0.0, float(self.data.qpos[adr])) for adr in self.belly_qpos_adr], dtype=np.float64
             )

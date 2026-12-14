@@ -39,7 +39,13 @@ def try_import_franky() -> Optional[Any]:
         env_site = os.environ.get("FRANKY_SITE_PACKAGES", "").strip()
         if env_site:
             extra_paths.append(Path(env_site))
-        extra_paths.append(FRANKY_VENV_SITE)
+        extra_paths.extend(
+            [
+                REPO_ROOT / ".venv/lib/python3.10/site-packages",
+                FRANKY_VENV_SITE,
+                REPO_ROOT.parent / "retarget/ws_imu_hand_retarget/.cache/franky-venv/lib/python3.10/site-packages",
+            ]
+        )
         for cand in extra_paths:
             if cand.exists() and str(cand) not in sys.path:
                 sys.path.insert(0, str(cand))

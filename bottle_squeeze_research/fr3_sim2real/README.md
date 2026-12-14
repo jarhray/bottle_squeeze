@@ -6,9 +6,9 @@
 
 ## 核心设计特点（为什么仿真策略可以直接上真机？）
 
-1. **无需提前把瓶子固定在手上：支持第三视角相机引导的强鲁棒自主桌面抓瓶（v2 升级）**
-   - 默认模式 `--start-mode table_upright` 下，软瓶直接**立放在桌面取放区**（任意位置与偏航角），FR3 先停在无遮挡扫描位，第三视角 RGB-D 相机（如三脚架架设的 D455）通过 **3×3 有效深度去飞点/补空洞滤波 + 在线桌面平面高度 $Z_{\text{table}}$ 自估计 + 2D 连通域聚类与瓶体几何先验评分**，在 **45% 透明瓶深度空洞、杂物盒干扰、+14 mm 桌高误差**下依然稳定检出瓶心。
-   - **粗标定即插即用（实测抗 ±18–22 mm 外参偏差）**：RH5DG2 张手开口达 **150.1 mm**（`> 2.2×` 瓶径 66 mm，100% 处于 `registers.hpp` 真机限位内零截断），配合两阶段高空避障预抓取 + 沿手掌 C 型开口双角平分线（`+0.573 X_h + 0.819 Z_h`）的**双速触觉+腕力三重抗噪守护逼近**（侧碰自动横移对中、双帧防抖防空中误停、抓起/抬起失败自动撤离重试）；后续做完精准手眼标定后，用 [`calibrate_camera.py`](calibrate_camera.py) 一键写入精确 4×4 外参矩阵即可无缝升级。
+1. **无需提前把瓶子固定在手上：支持第三视角相机引导的零碰撞强鲁棒自主桌面抓瓶（v3 协同自适应升级）**
+   - 默认模式 `--start-mode table_upright` 下，软瓶直接**立放在桌面取放区**（任意位置与偏航角），FR3 先停在无遮挡扫描位，第三视角 RGB-D 相机（如三脚架架设的 D455）通过 **3×3 有效深度去飞点/补空洞滤波 + 在线桌面平面高度 $Z_{\text{table}}$ 自估计 + 2D 连通域聚类 + 非瓶体桌面障碍点云提取**，在 **45% 透明瓶深度空洞、双杂物盒干扰、+14 mm 桌高误差**下稳定检出瓶心并规划 `[-165°, +165°]` 腕臂+五指球掠体积**零碰撞接近偏航角**。
+   - **粗标定即插即用（实测抗 ±18–22 mm 外参偏差）**：RH5DG2 张手开口达 **150.1 mm**（`> 2.2×` 瓶径 66 mm，100% 处于 `registers.hpp` 真机限位内零截断），配合空载 **Median+MAD 自适应抗噪去皮**、**Live-FK 实测正运动学零超调接触锁**与弱手驻留增压/退钩重扫；后续做完精准手眼标定后，用 [`calibrate_camera.py`](calibrate_camera.py) 一键写入精确 4×4 外参矩阵即可无缝升级。
    - 抓稳后垂直抬离桌面，由 FR3 腕部平滑滚动 **180°**（`fr3_joint7` 顺滑旋转，各轴余量 `> 0.62 rad`），使**小指+无名指精准锁在下方刚性锥形瓶肩**、**拇指+食指+中指位于柔顺瓶腹**，并在悬停称重/下降/回吸阶段引入零压防滑护托与平滑加速度腕力护底，无缝衔接涂覆；传入 `--return-bottle` 还可涂完后自动翻转立回桌面并松手撤离。
    - 仍完整保留 `--start-mode in_hand` 兼容模式（瓶体预置于手中直接涂覆）。
 2. **完整真实机器人装配 + 360° 平滑圆柱柔顺瓶腹**
@@ -20,10 +20,10 @@
    - 自动发现项目内 `.cache/franky-venv` 中的 `franky-control 2.0.0`。
    - 真机默认支持 `franky.CartesianImpedanceTracker`（1 kHz 笛卡尔阻抗 + `PostureTask` 零空间姿态保持）、`franky.CartesianMotion`（原生 `franky.Affine` 位姿控制）以及 `franky.Model` 求解 IK + `franky.JointMotion` 三种模式。
    - 每一控制步强制施加相对实测关节角 `obs.q_arm` 的 `< 0.115 rad` 硬安全门控（严守真机 `0.15 rad` 反馈偏差急停线）。
-4. **100% 零特权观测 + v2 强鲁棒 Sim-to-Real 估计与控制架构（Sim 与 Real 同一份代码）**：
-   - 策略输入 [`RobotObservation`](robot_interface.py) **只包含真机可测信号**：第三视角 RGB-D 瓶体检测 `bottle_detection`、FR3 7 轴关节角/速度/法兰位姿与腕部外力 `O_F_ext_hat_K`、RH5DG2 13 路关节角与 **8 块真实触觉测区**（5 指尖 + 3 掌垫）、以及可选延迟视觉线宽反馈（传 `--no-camera` 亦可纯触觉闭环）。
-   - **尺度不变 26 维 RMA 时序网络 (`TactileProprioFlowNet v2`)**：输入融合 5 路**全局增益不变指尖力占比**与 3 路**零漂移磁编码器伺服挠度**（`16×26` 覆盖 0.80 s 滞后），在超宽 OOD 域随机化（触觉增益 `0.38–2.40×`、30% 随机坏死测区、壁刚度 `0.48–2.25×`、粘度 `0.50–2.20×`、屈服压 `0.8–2.3 kPa`、0–150 ms 控制延迟、200–480 ms 视觉延迟）下完成 2 轮训练，CPU 推理 `< 0.3 ms` @ 20 Hz。
-   - **无模型流量 Smith 预估器 + 局部 Herschel-Bulkley 雅可比自适应**：在线自动辨识视觉延迟（250–500 ms），以 $Q_{\text{smith}}(t) = Q_{\text{cam}}(t-\tau) + g_Q (\hat{P}(t) - \hat{P}(t-\tau))$ 数学抵消任意加性压力/触觉增益/屈服压偏置并补偿大延迟；在 24 项极限 Sim-to-Real 压测（[`stress_test_sim2real.py`](stress_test_sim2real.py)）中，OOD 涂布达标率由 **v1 基线 `8.3%` 跃升至 `75.0%`（9×）**，平均 MAE 降至 **`1.83 mm`**，极限自主抓起率由 **`66.7%` 提升至 `91.7%`**。
+4. **100% 零特权观测 + v3 本体-触觉-流变协同自适应 Sim-to-Real 架构（Sim 与 Real 同一份代码）**：
+   - 策略输入 [`RobotObservation`](robot_interface.py) **只包含真机可测信号**：第三视角 RGB-D 瓶体与障碍点云 `bottle_detection`、FR3 7 轴关节角/速度/法兰位姿与腕部外力 `O_F_ext_hat_K`、RH5DG2 13 路关节角与 **8 块真实触觉测区**（5 指尖 + 3 掌垫）、以及可选延迟视觉线宽反馈（传 `--no-camera` 亦可纯触觉闭环）。
+   - **刚领双指 PIP 曲率包络在线本体机械卡尺 + 尺度不变 26 维 RMA 时序网络 (`TactileProprioFlowNet`)**：悬停期由刚领持握角与对称预紧力在线解算未知瓶径零点偏移 $\Delta s_{\text{cal}}$（自动适配未见 Ø58–72 mm 异径瓶而标称 Ø66 mm 保持 `0.000` 死区），融合 5 路全局增益不变指尖力占比与 3 路零漂移磁编码器伺服挠度，CPU 推理 `< 0.3 ms` @ 20 Hz。
+   - **因果运动学包络约束的边界安全流量 Smith 预估器**：编码器+内压双重确认在线锁准视觉延迟（250–500 ms），隔离静止预压与运动涂布速度，并对 $\hat{P}(t) - \hat{P}(t-\tau)$ 施加 $\Delta s_\tau$ 因果运动学包络以免疫 90° 转角刮擦触觉漂移；在 24 项极限 Sim-to-Real 压测（[`stress_test_sim2real.py`](stress_test_sim2real.py)）中，**12 项恶劣抓涂完整达标率由 v1 `33.3%` → v2 `58.3%` → v3 `100.0% (12/12)`（平均 MAE `0.98 mm`）**，**12 项极端 OOD 涂布达标率由 v1 `8.3%` → v2 `75.0%` → v3 `91.7% (11/12)`（平均 MAE `1.00 mm`）**，综合通过率达 **`95.8% (23/24)`**。
 
 ---
 
@@ -44,8 +44,8 @@
 | [`deploy_real.py`](deploy_real.py) | 统一启动入口：`--mode sim` / `--mode dry-run` / `--mode live`，默认 `--start-mode table_upright` 自主抓瓶（支持 `--return-bottle`、`--save-detect-overlay`） |
 | [`calibrate_real2sim.py`](calibrate_real2sim.py) | 根据真机录制的 `.npz` 遥测与电子秤实测值自动标定并回写 `workcell_config.json` |
 | [`eval_and_visualize.py`](eval_and_visualize.py) | 策略消融 + 跨 6 组未见瓶况 + 6 组随机桌面位置/粗糙相机误差自主抓涂评测，自动生成总表、分镜与高清双视角 MP4 视频 |
-| [`stress_test_sim2real.py`](stress_test_sim2real.py) | 24 项极限对抗 Sim-to-Real 鲁棒性压测基准（12 项恶劣抓瓶 + 12 项超分布涂布），支持 v1 vs v2 同种子对比出图 |
-| [`tests/test_sim2real_pipeline.py`](tests/test_sim2real_pipeline.py) | 8 项全链路自动化验证测试（IK、扩展行程零限幅、相机标定与杂物/空洞鲁棒检测、自主抓-翻-称-涂-放闭环、Dry-Run 故障急停、500 ms 延迟与无视觉触觉漂移 OOD 验证） |
+| [`stress_test_sim2real.py`](stress_test_sim2real.py) | 24 项极限对抗 Sim-to-Real 鲁棒性压测基准（12 项恶劣抓瓶 + 12 项超分布涂布）+ 24 组未见随机多因子泛化评测，支持 `v1 → v2 → v3` 三代同种子对比出图 |
+| [`tests/test_sim2real_pipeline.py`](tests/test_sim2real_pipeline.py) | 10 项全链路自动化验证测试（IK、扩展行程零限幅、相机标定与杂物/空洞鲁棒检测、自主抓-翻-称-涂-放闭环、Dry-Run 故障急停、500 ms 延迟与盲涂漂移、`P05` 杂物零碰撞、`P07` 细瓶卡尺与 `P11` 0.65× 弱手力验证） |
 
 ---
 
@@ -136,27 +136,33 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MUJOCO_GL=egl \
 # 运行全套定量评测与双视角高清视频/分镜生成
 CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl OMP_NUM_THREADS=1 python3 -m bottle_squeeze_research.fr3_sim2real.eval_and_visualize
 
-# 运行 24 项极限对抗 Sim-to-Real 压测并生成 v1 vs v2 对比图
-CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl OMP_NUM_THREADS=1 \
+# 运行 24 项极限对抗 Sim-to-Real 压测并生成 v1 -> v2 -> v3 三代对比看板
+CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   python3 -m bottle_squeeze_research.fr3_sim2real.stress_test_sim2real \
-  --tag v2_robust --out bottle_squeeze_research/fr3_sim2real/results/stress_v2_robust.json
+  --tag v3_coadaptive --out bottle_squeeze_research/fr3_sim2real/results/stress_v3_coadaptive.json
 CUDA_VISIBLE_DEVICES="" python3 -m bottle_squeeze_research.fr3_sim2real.stress_test_sim2real \
   --compare-json bottle_squeeze_research/fr3_sim2real/results/stress_v1_baseline.json \
                  bottle_squeeze_research/fr3_sim2real/results/stress_v2_robust.json \
+                 bottle_squeeze_research/fr3_sim2real/results/stress_v3_coadaptive.json \
   --plot-out bottle_squeeze_research/fr3_sim2real/results/fig_sim2real_robustness_comparison.png
 
-# 实时 3D 窗口观看 24 项极限随机压测中的任意单个场景（支持前缀缩写如 P05 / P09 / C08 / C11）
+# 运行 24 组未见随机种子多因子并发泛化测试
+CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  python3 -m bottle_squeeze_research.fr3_sim2real.stress_test_sim2real --random-generalization 24
+
+# 实时 3D 窗口观看 24 项极限随机压测中的任意单个场景（支持前缀缩写如 P05 / P07 / P11 / C08）
 python3 -m bottle_squeeze_research.fr3_sim2real.stress_test_sim2real --list
 python3 -m bottle_squeeze_research.fr3_sim2real.stress_test_sim2real --scenario P05 --view --return-bottle
+python3 -m bottle_squeeze_research.fr3_sim2real.stress_test_sim2real --scenario P07 --view --return-bottle
 python3 -m bottle_squeeze_research.fr3_sim2real.stress_test_sim2real --scenario C08 --view
 
-# 运行全部 8 项自动化测试
-CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl OMP_NUM_THREADS=1 python3 -m unittest discover -s bottle_squeeze_research/fr3_sim2real/tests -v
+# 运行全部 10 项自动化测试
+CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python3 -m unittest discover -s bottle_squeeze_research/fr3_sim2real/tests -v
 ```
 
 ### 工程报告与可视化成果
-- **Sim-to-Real 鲁棒性深度诊断与 v2 架构完整报告**：[`SIM2REAL_ROBUSTNESS_REPORT.md`](SIM2REAL_ROBUSTNESS_REPORT.md)
-- **24 项极限 Sim-to-Real 鲁棒性压测对比看板（v1 vs v2）**：[`results/fig_sim2real_robustness_comparison.png`](results/fig_sim2real_robustness_comparison.png)
+- **Sim-to-Real 鲁棒性深度诊断与 v3 协同自适应架构完整报告**：[`SIM2REAL_ROBUSTNESS_REPORT.md`](SIM2REAL_ROBUSTNESS_REPORT.md)
+- **24 项极限 Sim-to-Real 鲁棒性三代压测对比看板（v1 → v2 → v3）**：[`results/fig_sim2real_robustness_comparison.png`](results/fig_sim2real_robustness_comparison.png)
 - **4 项典型极限随机场景实拍分镜与高清双视角连播视频**：[`results/fig_sim2real_ood_storyboard.png`](results/fig_sim2real_ood_storyboard.png)、[`results/fr3_sim2real_ood_showcase.mp4`](results/fr3_sim2real_ood_showcase.mp4)
 - 全自主抓瓶—翻转—称重—涂覆—放回高清双视角演示视频：[`results/fr3_rh5dg2_pick_and_coat_demo.mp4`](results/fr3_rh5dg2_pick_and_coat_demo.mp4)
 - 全自主 8 阶段实拍分镜图：[`results/fig_fr3_pick_and_coat_storyboard.png`](results/fig_fr3_pick_and_coat_storyboard.png)

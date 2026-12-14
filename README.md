@@ -1,6 +1,11 @@
 # Franka FR3 + RH5DG2 软瓶自主抓取与闭环涂布 Sim-to-Real 仓库 (`bottle_squeeze`)
 
-本仓库面向 **Ubuntu 22.04 + ROS 2 Humble** 真机部署，开箱内置完整的 **Franka Research 3 (`fr3.urdf` + 碰撞/视觉网格)**、**因时 RH5DG2 右手 (`RH5DG2_R_2026_01_12.urdf` + 27 个 STL 网格)**、**v2 强鲁棒 Sim-to-Real 策略权重**（`sim2real_tactile_policy.pt`）、**RGB-D 点云零碰撞避障抓瓶规划器**、**MuJoCo 高保真验证环境** 与 **一键部署脚本**。
+本仓库面向 **Ubuntu 22.04 + ROS 2 Humble** 真机部署，开箱内置完整的 **Franka Research 3 (`fr3.urdf` + 碰撞/视觉网格)**、**因时 RH5DG2 右手 (`RH5DG2_R_2026_01_12.urdf` + 27 个 STL 网格)**、**v3 本体-触觉-流变协同自适应 Sim-to-Real 策略栈**（`sim2real_tactile_policy.pt` + 刚领本体卡尺 + 因果包络流量 Smith 预估器）、**RGB-D 点云零碰撞避障抓瓶规划器**、**MuJoCo 高保真验证环境** 与 **一键部署脚本**。
+
+- **24 项超分布极限 Sim-to-Real 压测战绩（`v1 → v2 → v3`）**：
+  - **12 项恶劣自主桌面抓-翻-称-涂完整达标率（`< 2.0 mm`）**：`33.3% → 58.3% →` **`100.0% (12/12)`**（平均 MAE **`0.98 mm`**，含未见 Ø58/Ø72 mm 异径瓶、0.65× 弱手力、双杂物盒零碰撞避障、45% 深度空洞、±18–22 mm 相机粗标）；
+  - **12 项极端 OOD 涂布达标率（`< 1.5 mm` & 合格率 `≥ 55%`）**：`8.3% → 75.0% →` **`91.7% (11/12)`**（平均 MAE **`1.00 mm`**，圆角平均过冲 **`20.9%`**）；
+  - **综合达标率**：**`95.8% (23/24)`**，全套 **10/10 项自动化回归测试 100% 通过**。
 
 - **配套灵巧手 ROS 2 驱动仓库**：[`ws_rh5dg2`](https://github.com/jarhray/ws_rh5dg2)
 - **Sim-to-Real 24 项极限压测与方法报告**：[`SIM2REAL_ROBUSTNESS_REPORT.md`](bottle_squeeze_research/fr3_sim2real/SIM2REAL_ROBUSTNESS_REPORT.md)
@@ -93,14 +98,15 @@ cd ~/bottle_squeeze
 ```bash
 cd ~/bottle_squeeze
 
-# 1. 运行全套 9 项自动化单元测试（含 P05 杂物区零碰撞强断言）
+# 1. 运行全套 10 项自动化单元测试（含 P05 杂物区零碰撞、P07 细瓶本体卡尺与 P11 0.65x 弱手力强断言）
 ./scripts/test_all.sh
 
 # 2. 实时 3D MuJoCo 预览：完整自主抓瓶 → 翻转 → 称重 → 闭环涂布 → 立回桌面
 ./scripts/launch_real_workcell.sh sim-view
 
-# 3. 实时 3D 预览任意极限随机压测场景（如 P05 桌面杂物零碰撞避障抓涂 + 立回桌面）
+# 3. 实时 3D 预览任意极限随机压测场景（如 P05 桌面杂物零碰撞避障 / P07 未见细瓶 / P11 弱手力）
 ./scripts/launch_real_workcell.sh stress-view P05 --return-bottle
+./scripts/launch_real_workcell.sh stress-view P07 --return-bottle
 ```
 
 ---
@@ -115,17 +121,17 @@ bottle_squeeze/
 │   ├── setup_ubuntu22_humble.sh               # 一键配置环境脚本（venv + franky + torch + mujoco + 自检）
 │   ├── preflight_real_check.py                # 零动作只读硬件联调预检（FR3 + RH5DG2 + D455 检测验证）
 │   ├── launch_real_workcell.sh                # 一键启动封装（自动隔离 Conda、source ROS 2 & ws_rh5dg2）
-│   └── test_all.sh                            # 全套 9 项 Sim-to-Real 单元测试入口
+│   └── test_all.sh                            # 全套 10 项 Sim-to-Real 单元测试入口
 └── bottle_squeeze_research/
     ├── sim/                                   # 集总气-液-固软瓶物理内核与 L 型轨迹模块
     └── fr3_sim2real/                          # 核心 FR3 + RH5DG2 Sim-to-Real 部署与评测代码
         ├── config.py / workcell_config.json   # 100% 相对路径可移植工位配置
         ├── deploy_real.py / real_backend.py   # 统一 sim / dry-run / live 入口与 franky + ROS 2 真机驱动桥
-        ├── policies.py                        # 26-D RMA 估计器 + 流量 Smith 预估器 + RGB-D 避障抓瓶规划器
+        ├── policies.py                        # v3 刚领本体卡尺 + 因果包络 Smith 预估器 + 零碰撞抓瓶规划器
         ├── third_person_perception.py         # D455 抗空洞去飞点 + 桌面自估计 + 障碍点云提取
         ├── assets/robots/{fr3,rh5dg2}/        # 内置官方 FR3 / RH5DG2 URDF 与网格（零外部路径依赖）
         ├── assets/fr3_visual/                 # 预转换 FR3 多材质可视化 OBJ 网格
-        ├── checkpoints/                       # 训练好的 v2 强鲁棒 Sim-to-Real 模型权重
-        ├── results/                           # 对比图、实拍分镜与高清演示视频
-        └── tests/test_sim2real_pipeline.py    # 9 项自动化回归测试
+        ├── checkpoints/                       # 训练好的 Sim-to-Real 触觉-本体模型权重
+        ├── results/                           # v1->v2->v3 三代对比看板、实拍分镜与高清演示视频
+        └── tests/test_sim2real_pipeline.py    # 10 项自动化回归测试
 ```

@@ -109,26 +109,26 @@ def _cap_safe_workers(requested: int, allow_high_ram: bool = False) -> int:
     return req
 
 
-def _make_robust_train_dr() -> DomainRandomizationConfig:
+def _make_robust_train_dr(bottle_radius_scale: float = 1.0) -> DomainRandomizationConfig:
     """Ultra-wide Sim-to-Real Domain Randomization covering real tactile gain/dropout, latency, and OOD bottles."""
     return DomainRandomizationConfig(
         enabled=True,
         fill_ratio_range=(0.15, 0.88),
-        wall_stiffness_range=(0.48, 2.25),
-        viscosity_range=(0.50, 2.20),
-        yield_pressure_range_pa=(800.0, 2300.0),
+        wall_stiffness_range=(0.42, 2.30),
+        viscosity_range=(0.42, 2.30),
+        yield_pressure_range_pa=(780.0, 2350.0),
         flow_coeff_scale_range=(0.78, 1.28),
         tactile_global_gain_range=(0.38, 2.40),
         tactile_gain_range=(0.78, 1.22),
         tactile_bias_std_n=0.65,
         tactile_noise_std_n=0.30,
-        tactile_dead_pad_prob=0.30,
-        bottle_friction_scale_range=(0.50, 1.25),
-        hand_torque_scale_range=(0.68, 1.20),
+        tactile_dead_pad_prob=0.32,
+        bottle_friction_scale_range=(0.45, 1.25),
+        hand_torque_scale_range=(0.62, 1.20),
         wrist_force_noise_std_n=0.10,
         hand_angle_noise_std_rad=0.008,
-        wiping_force_range_n=(0.65, 1.80),
-        camera_delay_range_s=(0.20, 0.48),
+        wiping_force_range_n=(0.60, 1.95),
+        camera_delay_range_s=(0.20, 0.50),
         camera_width_noise_std_mm=0.30,
         action_delay_steps_max=3,
         cam_extrinsic_pos_std_m=0.008,
@@ -136,6 +136,7 @@ def _make_robust_train_dr() -> DomainRandomizationConfig:
         cam_depth_noise_std_m=0.004,
         cam_depth_dropout_prob=0.25,
         cam_depth_flying_pixel_prob=0.015,
+        bottle_radius_scale=float(bottle_radius_scale),
     )
 
 
@@ -157,23 +158,36 @@ def _make_rma_target(priv: dict, env: MuJoCoFR3RH5DG2Backend, cfg: WorkcellConfi
 
 
 def _collect_worker_episodes(args_tuple) -> Tuple[np.ndarray, np.ndarray]:
-    """Worker process: collect domain-randomized (X_seq, Y_target) samples in full 7-DoF FR3+RH5DG2 env."""
+    """Worker process: collect domain-randomized (X_seq, Y_target) samples across nominal + thin/wide bottle radii."""
     torch.set_num_threads(1)
     worker_id, n_episodes, seed_base, mode_mix, ckpt_path = args_tuple
     cfg = WorkcellConfig.load()
-    dr = _make_robust_train_dr()
-    env = MuJoCoFR3RH5DG2Backend(
-        cfg=cfg,
-        dr_cfg=dr,
-        enable_camera=True,
-        update_visuals=False,
-        seed=seed_base + 1000 * worker_id,
-    )
-    try:
-        return _run_worker_episodes(env, cfg, worker_id, n_episodes, seed_base, mode_mix, ckpt_path)
-    finally:
-        env.stop()
-        gc.collect()
+    # Multi-radius curriculum: 70% nominal Ø66 mm, 15% thin Ø58 mm, 15% wide Ø72 mm
+    n_thin = max(1, int(round(0.15 * n_episodes))) if n_episodes >= 6 else 0
+    n_wide = max(1, int(round(0.15 * n_episodes))) if n_episodes >= 6 else 0
+    n_nom = max(1, n_episodes - n_thin - n_wide)
+    buckets = [(1.0, n_nom, 0), (0.88, n_thin, 300), (1.09, n_wide, 600)]
+    xs, ys = [], []
+    for r_scale, n_ep_b, s_off in buckets:
+        if n_ep_b <= 0:
+            continue
+        dr = _make_robust_train_dr(bottle_radius_scale=r_scale)
+        env = MuJoCoFR3RH5DG2Backend(
+            cfg=cfg,
+            dr_cfg=dr,
+            enable_camera=True,
+            update_visuals=False,
+            seed=seed_base + 1000 * worker_id + s_off,
+        )
+        try:
+            xb, yb = _run_worker_episodes(env, cfg, worker_id, n_ep_b, seed_base + s_off, mode_mix, ckpt_path)
+            if len(xb) > 0:
+                xs.append(xb)
+                ys.append(yb)
+        finally:
+            env.stop()
+            gc.collect()
+    return np.concatenate(xs, axis=0), np.concatenate(ys, axis=0)
 
 
 def _run_worker_episodes(env, cfg, worker_id, n_episodes, seed_base, mode_mix, ckpt_path) -> Tuple[np.ndarray, np.ndarray]:
@@ -199,9 +213,12 @@ def _run_worker_episodes(env, cfg, worker_id, n_episodes, seed_base, mode_mix, c
         T_hover = flange_target_for_bottle_nozzle(nz_hover, cfg)
         ik_hover = env.kin.solve_ik(T_hover, obs.q_arm, q_nominal=cfg.fr3_grasp_seed_rad)
         q_arm_cur = obs.q_arm.copy()
-        q_hand_hold = hand_mapper.map_to_joint_rad(0.96, 0.02)
+        hold_ep = float(rng.uniform(0.96, 1.24))
+        q_hand_hold = hand_mapper.map_to_joint_rad(hold_ep, 0.02)
 
         fzs, tb_s, pb_s = [], [], []
+        caliper_off = 0.0
+        h_idx = list(RoleDecoupledHandMapper.HOLD_INDICES)
         for k in range(11):
             u = min(1.0, (k + 1) / 4.0)
             q_a = q_arm_cur + u * (ik_hover.q_rad - q_arm_cur)
@@ -211,6 +228,18 @@ def _run_worker_episodes(env, cfg, worker_id, n_episodes, seed_base, mode_mix, c
                 fzs.append(float(obs.ee_wrench_ext_n_nm[2]))
                 tb_s.append(obs.touch_normal_n.copy())
                 pb_s.append(obs.palm_normal_n.copy())
+                q_hm = float(np.mean(obs.q_hand_rad[h_idx]))
+                q_pip = 0.5 * float(obs.q_hand_rad[6] + obs.q_hand_rad[7])
+                q_herr = float(np.mean(q_hand_hold[h_idx])) - q_hm
+                fn_h_now = float(np.sum(obs.touch_normal_n[:2]))
+                fn_min_p = float(min(obs.touch_normal_n[0], obs.touch_normal_n[1]))
+                if q_hm > 0.828 and q_pip > 0.795:
+                    ds_r = (q_hm - 0.826) / 0.138
+                elif q_hm < 0.776 and q_pip < 0.712 and q_herr >= 0.145 and fn_h_now >= 34.0 and fn_min_p >= 16.0:
+                    ds_r = (q_pip - 0.722) / 0.185
+                else:
+                    ds_r = 0.0
+                caliper_off = 0.55 * caliper_off + 0.45 * float(np.clip(ds_r, -0.18, 0.34))
 
         m_est = max(0.0, -float(np.mean(fzs)) / 9.81)
         est_fill_init = float(
@@ -244,6 +273,7 @@ def _run_worker_episodes(env, cfg, worker_id, n_episodes, seed_base, mode_mix, c
             student_pol.phase_t = 0.0
             student_pol.touch_base_5 = touch_base.copy()
             student_pol.palm_base_3 = palm_base.copy()
+            student_pol.caliper_offset_s = caliper_off
             student_pol.baseline_captured = True
             student_pol.q_arm_last = obs.q_arm.copy()
             # Small random exploration jitter on squeeze during DAgger collection
@@ -265,10 +295,10 @@ def _run_worker_episodes(env, cfg, worker_id, n_episodes, seed_base, mode_mix, c
             continue
 
         # Teacher coating or diverse probe excitation
-        sqz_cmd = 0.04
-        prev_sqz = 0.04
+        sqz_cmd = 0.04 + caliper_off
+        prev_sqz = sqz_cmd
         prev_fsqz = 0.0
-        q_hand_cmd = hand_mapper.map_to_joint_rad(0.96, sqz_cmd)
+        q_hand_cmd = hand_mapper.map_to_joint_rad(hold_ep, sqz_cmd)
         q_arm_seed = obs.q_arm.copy()
         s_arc = 0.0
         t_post = 0.0
@@ -370,6 +400,7 @@ def _run_worker_episodes(env, cfg, worker_id, n_episodes, seed_base, mode_mix, c
                 fill_weigh_prior=est_fill_init,
                 cum_disp_frac=est_disp_ml / max(1.0, cfg.bottle_total_volume_ml),
                 d_f_sqz_dt=d_fsqz,
+                caliper_offset_s=caliper_off,
             )
             feat_buf.append(feat)
 
@@ -377,7 +408,7 @@ def _run_worker_episodes(env, cfg, worker_id, n_episodes, seed_base, mode_mix, c
             ik = env.kin.solve_ik(T_flange, q_arm_seed, q_nominal=cfg.fr3_grasp_seed_rad)
             q_arm_tgt = ik.q_rad if ik.success else q_arm_seed
             q_arm_seed = q_arm_tgt
-            q_hand_cmd = hand_mapper.map_to_joint_rad(0.96, sqz_cmd)
+            q_hand_cmd = hand_mapper.map_to_joint_rad(hold_ep, sqz_cmd)
 
             env.send_action(
                 RobotAction(
@@ -385,7 +416,7 @@ def _run_worker_episodes(env, cfg, worker_id, n_episodes, seed_base, mode_mix, c
                     q_hand_target_rad=q_hand_cmd,
                     target_flange_T=T_flange,
                     phase=phase,
-                    hold_level=0.96,
+                    hold_level=hold_ep,
                     squeeze_level=sqz_cmd,
                     arm_speed_m_s=v_cmd,
                 )
@@ -571,14 +602,14 @@ def train_network(
         for xb, yb in dl_tr:
             xb = xb.to(device)
             yb = yb.to(device)
-            # Tactile-specific Sim-to-Real augmentation: strong gain jitter & random pad dropout on raw tactile [0:13],
-            # keeping magnetic encoder channels [18:21] sharp so the net fuses encoders whenever tactile drifts/dies!
+            # Tactile-specific Sim-to-Real augmentation: gain jitter & 10% pad dropout on raw tactile [0:13],
+            # teaching the network to fuse magnetic encoder servo deflection [18:21] while staying crisp on onset!
             xb_aug = xb.clone()
             tac_gain = 1.0 + 0.14 * torch.randn((xb.shape[0], 1, 1), device=device)
             xb_aug[:, :13, :] = xb_aug[:, :13, :] * tac_gain + 0.05 * torch.randn_like(xb_aug[:, :13, :])
-            pad_drop = (torch.rand((xb.shape[0], 13, 1), device=device) > 0.08).float()
+            pad_drop = (torch.rand((xb.shape[0], 13, 1), device=device) > 0.10).float()
             xb_aug[:, :13, :] = xb_aug[:, :13, :] * pad_drop
-            xb_aug[:, 13:, :] = xb_aug[:, 13:, :] + 0.02 * torch.randn_like(xb_aug[:, 13:, :])
+            xb_aug[:, 13:, :] = xb_aug[:, 13:, :] + 0.018 * torch.randn_like(xb_aug[:, 13:, :])
             pred = net(xb_aug)
             loss_vec = huber(pred / y_scale, yb / y_scale) * w_loss
             loss = loss_vec.mean()

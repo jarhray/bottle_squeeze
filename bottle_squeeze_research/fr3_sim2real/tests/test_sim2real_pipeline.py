@@ -426,6 +426,33 @@ class TestFR3RH5DG2Sim2Real(unittest.TestCase):
         self.assertGreater(met["pass_rate_pct"], 65.0, f"Cluttered P05 bead pass rate too low: {met}")
         self.assertLess(end_bz, -0.85, f"Returned bottle did not stand upright cleanly (end_bz={end_bz:.2f})")
 
+    def test_10_v3_collar_caliper_thin_bottle_and_weak_hand_adaptation(self):
+        """v3 Collar-Caliper & Co-Adaptive controller passes unseen Ø58 mm thin bottle (P07) and 0.65x weak hand (P11)."""
+        from bottle_squeeze_research.fr3_sim2real.stress_test_sim2real import find_scenario, _instantiate_scenario
+
+        # (a) Unseen Ø58 mm thin bottle: proprioceptive collar caliper detects +0.20..0.34 offset & achieves <1.2 mm MAE
+        kind7, sc7 = find_scenario(self.cfg, "P07")
+        env7, pol7, max_steps7 = _instantiate_scenario(
+            self.cfg, self.cfg.policy_checkpoint, kind7, sc7, update_visuals=False, return_bottle=False
+        )
+        met7 = compute_metrics(run_episode(env7, pol7, self.cfg, max_steps=max_steps7, verbose=False), self.cfg)
+        env7.stop()
+        self.assertTrue(pol7.grasp_verified, "Failed to grasp unseen Ø58 mm thin bottle!")
+        self.assertGreater(pol7.coat_policy.caliper_offset_s, 0.16, "Collar caliper did not detect thin Ø58 mm diameter!")
+        self.assertLess(met7["mae_mm"], 1.2, f"Thin Ø58 mm bottle MAE too high: {met7}")
+        self.assertGreater(met7["pass_rate_pct"], 75.0, f"Thin Ø58 mm bottle pass rate too low: {met7}")
+
+        # (b) 0.65x weak hand torque + 100 ms action delay: autonomous pickup-flip-weigh-coat achieves <1.5 mm MAE
+        kind11, sc11 = find_scenario(self.cfg, "P11")
+        env11, pol11, max_steps11 = _instantiate_scenario(
+            self.cfg, self.cfg.policy_checkpoint, kind11, sc11, update_visuals=False, return_bottle=False
+        )
+        met11 = compute_metrics(run_episode(env11, pol11, self.cfg, max_steps=max_steps11, verbose=False), self.cfg)
+        env11.stop()
+        self.assertTrue(pol11.grasp_verified, "0.65x weak hand failed to verify bottle grasp!")
+        self.assertLess(met11["mae_mm"], 1.5, f"0.65x weak hand P11 MAE too high: {met11}")
+        self.assertGreater(met11["pass_rate_pct"], 65.0, f"0.65x weak hand P11 pass rate too low: {met11}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

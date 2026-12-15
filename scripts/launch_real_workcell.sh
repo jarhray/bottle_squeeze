@@ -6,12 +6,13 @@
 # activates .venv (Python 3.10) before running preflight / dry-run / sim / live!
 #
 # Examples:
-#   ./scripts/launch_real_workcell.sh preflight --fr3-ip 172.16.0.2 --check-ros --check-camera --save-overlay /tmp/detect.png
+#   ./scripts/launch_real_workcell.sh preflight --fr3-ip 172.16.0.2 --verify-wrench-sign --check-ros --check-camera --save-overlay /tmp/detect.png
 #   ./scripts/launch_real_workcell.sh dry-run
 #   ./scripts/launch_real_workcell.sh sim-view
 #   ./scripts/launch_real_workcell.sh stress-view P05 --return-bottle
 #   ./scripts/launch_real_workcell.sh calibrate-cam --pos 1.10 -0.54 0.56 --lookat 0.51 -0.12 0.12 --write
-#   ./scripts/launch_real_workcell.sh live --fr3-ip 172.16.0.2 --dynamics 0.05 --return-bottle
+#   ./scripts/launch_real_workcell.sh hover-dry-test --fr3-ip 172.16.0.2 --return-bottle
+#   ./scripts/launch_real_workcell.sh live --fr3-ip 172.16.0.2 --step-confirm --dynamics 0.05 --return-bottle
 # ==============================================================================
 set -eo pipefail
 
@@ -76,6 +77,21 @@ case "$cmd" in
   calibrate-cam)
     exec "$PY" -m bottle_squeeze_research.fr3_sim2real.calibrate_camera "$@"
     ;;
+  hover-dry-test)
+    mkdir -p "$REPO_DIR/recordings"
+    exec "$PY" -m bottle_squeeze_research.fr3_sim2real.deploy_real \
+      --mode live \
+      --start-mode table_upright \
+      --fr3-control-mode cartesian_impedance \
+      --dynamics 0.04 \
+      --tare-empty \
+      --auto-approach \
+      --hover-dry-test \
+      --step-confirm \
+      --save-detect-overlay "$REPO_DIR/recordings/real_detect_hover_test.png" \
+      --record "$REPO_DIR/recordings/real_hover_drytest_$(date +%Y%m%d_%H%M%S).npz" \
+      "$@"
+    ;;
   live)
     mkdir -p "$REPO_DIR/recordings"
     exec "$PY" -m bottle_squeeze_research.fr3_sim2real.deploy_real \
@@ -90,7 +106,7 @@ case "$cmd" in
       "$@"
     ;;
   *)
-    sed -n '2,15p' "${BASH_SOURCE[0]}"
+    sed -n '2,17p' "${BASH_SOURCE[0]}"
     exit 0
     ;;
 esac

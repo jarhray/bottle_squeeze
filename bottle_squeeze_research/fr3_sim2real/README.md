@@ -45,7 +45,7 @@
 | [`calibrate_real2sim.py`](calibrate_real2sim.py) | 根据真机录制的 `.npz` 遥测与电子秤实测值自动标定并回写 `workcell_config.json` |
 | [`eval_and_visualize.py`](eval_and_visualize.py) | 策略消融 + 跨 6 组未见瓶况 + 6 组随机桌面位置/粗糙相机误差自主抓涂评测，自动生成总表、分镜与高清双视角 MP4 视频 |
 | [`stress_test_sim2real.py`](stress_test_sim2real.py) | 24 项极限对抗 Sim-to-Real 鲁棒性压测基准（12 项恶劣抓瓶 + 12 项超分布涂布）+ 48 组未见随机 10 因子并发泛化评测，支持 `v1 → v2 → v3 → v4` 四代对比看板出图 |
-| [`tests/test_sim2real_pipeline.py`](tests/test_sim2real_pipeline.py) | 11 项全链路自动化验证测试（IK、高挤压行程零限幅、杂物/空洞鲁棒检测、自主抓-翻-称-涂-放闭环、Dry-Run 故障急停、500 ms 延迟与盲涂漂移、`P05` 杂物零碰撞、`P07` 细瓶卡尺、`P11` 0.65× 弱手力及 `test_11` 30 维 v4 未见 10 因子并发非水状抓涂强断言） |
+| [`tests/test_sim2real_pipeline.py`](tests/test_sim2real_pipeline.py) | 12 项全链路自动化验证测试（含 `test_11` 30 维 v4 未见 10 因子并发抓涂及 `test_12` v5 真机倾斜平面/阴影不变任意色线宽/空中干跑/FR3 脉动与慢串口弱力矩高阻尼端到端断言） |
 
 ---
 
@@ -162,7 +162,11 @@ python3 -m bottle_squeeze_research.fr3_sim2real.stress_test_sim2real --scenario 
 python3 -m bottle_squeeze_research.fr3_sim2real.stress_test_sim2real --scenario P07 --view --return-bottle
 python3 -m bottle_squeeze_research.fr3_sim2real.stress_test_sim2real --scenario C08 --view
 
-# 运行全部 11 项自动化测试
+# 运行 v5 8 项真机现实失配压测（FR3 脉动/偏置 + 低速 RS-485 串口 + 5° 倾斜三脚架 + 弱力矩高阻尼）
+CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  python3 -m bottle_squeeze_research.fr3_sim2real.stress_test_sim2real --real-hardware-stress --tag v5_real_ready
+
+# 运行全部 12 项自动化测试
 CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python3 -m unittest discover -s bottle_squeeze_research/fr3_sim2real/tests -v
 ```
 

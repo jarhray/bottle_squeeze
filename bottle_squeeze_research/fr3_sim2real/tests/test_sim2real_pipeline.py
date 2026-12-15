@@ -539,6 +539,123 @@ class TestFR3RH5DG2Sim2Real(unittest.TestCase):
         self.assertGreaterEqual(met_c["pass_rate_pct"], 55.0, f"Multi-factor coating pass rate too low: {met_c}")
         self.assertLess(met_c["corner_overshoot_pct"], 65.0, f"Multi-factor coating corner overshoot too high: {met_c}")
 
+    def test_12_v5_real_hardware_hardening(self):
+        """v5 Real-World Hardening: mutable CameraInfo intrinsics, 5° tilted tabletop plane fit, shadow-invariant any-color FWHM bead width, hover-dry-test, and FR3-ripple/slow-RS485/weak-damped end-to-end PASS."""
+        from bottle_squeeze_research.fr3_sim2real.third_person_perception import (
+            ThirdPersonBottleDetector,
+            get_third_person_calibration,
+        )
+
+        # (a) Mutable CameraCalibration + dynamic D455 848x480 intrinsics update (no FrozenInstanceError!)
+        calib = get_third_person_calibration(self.cfg)
+        det_eng = ThirdPersonBottleDetector(self.cfg, calib)
+        det_eng.update_intrinsics(848, 480, 612.5, 612.2, 424.0, 240.0)
+        self.assertEqual((calib.width, calib.height), (848, 480))
+        self.assertEqual(det_eng._x_ray.shape, (480, 848))
+
+        # (b) 3D tilted tabletop plane fit (~5.7° slope + clutter outliers)
+        rng = np.random.default_rng(123)
+        xx = rng.uniform(0.35, 0.65, size=2000)
+        yy = rng.uniform(-0.38, -0.15, size=2000)
+        zz = 0.08 * (xx - 0.50) - 0.06 * (yy + 0.25) + 0.012 + rng.normal(0.0, 0.0015, size=2000)
+        zz[:250] += rng.uniform(0.05, 0.20, size=250)  # bottle + clutter outliers above plane
+        pts_base = np.stack([xx, yy, zz], axis=1)
+        a, b, c, tilt_deg = det_eng._fit_table_plane(pts_base, 0.0, 0.50, -0.25)
+        self.assertAlmostEqual(a, 0.08, delta=0.012)
+        self.assertAlmostEqual(b, -0.06, delta=0.012)
+        self.assertAlmostEqual(c, 0.012, delta=0.005)
+        self.assertGreater(tilt_deg, 5.0)
+
+        # (c) Shadow-invariant any-color FWHM bead width over noisy textured background
+        calib_bg = get_third_person_calibration(self.cfg)
+        det_bg = ThirdPersonBottleDetector(self.cfg, calib_bg)
+        h, w_img = calib_bg.height, calib_bg.width
+        yy_i, xx_i = np.mgrid[0:h, 0:w_img]
+        wood = np.stack(
+            [
+                np.clip(155 + 22 * np.sin(xx_i * 0.09 + 0.03 * yy_i) + rng.normal(0, 4, (h, w_img)), 0, 255),
+                np.clip(128 + 18 * np.sin(xx_i * 0.09 + 0.03 * yy_i) + rng.normal(0, 4, (h, w_img)), 0, 255),
+                np.clip(98 + 14 * np.sin(xx_i * 0.09 + 0.03 * yy_i) + rng.normal(0, 4, (h, w_img)), 0, 255),
+            ],
+            axis=-1,
+        ).astype(np.uint8)
+        det_bg.capture_plate_background(wood)
+        nozzle_xy = np.asarray(self.cfg.path_origin_xy_m, dtype=np.float64) + np.array([0.03, 0.0])
+        tang = np.array([1.0, 0.0], dtype=np.float64)
+        sample_xy = nozzle_xy - 0.012 * tang
+        # Cast realistic 50% dark hand shadow over empty plate -> MUST report 0.0 mm (zero false positive!)
+        shadow_empty = np.clip(wood.astype(np.float32) * 0.50, 0, 255).astype(np.uint8)
+        w_empty = det_bg.estimate_bead_width_from_rgb(shadow_empty, nozzle_xy, tang)
+        self.assertAlmostEqual(w_empty or 0.0, 0.0, delta=0.2, msg=f"Shadow false positive: {w_empty}")
+        # Render ray-projected 6.50 mm white cream & red ketchup beads inside 50% hand shadow
+        T_cb = np.linalg.inv(calib_bg.T_base_cam_opencv)
+        for bead_name, b_rgb in (("white_cream", np.array([235, 232, 224])), ("red_ketchup", np.array([185, 34, 28]))):
+            frame = shadow_empty.copy()
+            u_grid, v_grid = np.meshgrid(np.arange(w_img), np.arange(h))
+            p_n = np.array([sample_xy[0], sample_xy[1], self.cfg.plate_top_z_m, 1.0])
+            p_c = T_cb @ p_n
+            u0 = int(round(calib_bg.fx * p_c[0] / p_c[2] + calib_bg.cx))
+            v0 = int(round(calib_bg.fy * p_c[1] / p_c[2] + calib_bg.cy))
+            r0, r1 = max(0, v0 - 30), min(h, v0 + 30)
+            c0, c1 = max(0, u0 - 30), min(w_img, u0 + 30)
+            R_bc = calib_bg.T_base_cam_opencv[:3, :3]
+            o_b = calib_bg.T_base_cam_opencv[:3, 3]
+            rx = (u_grid[r0:r1, c0:c1] - calib_bg.cx) / calib_bg.fx
+            ry = (v_grid[r0:r1, c0:c1] - calib_bg.cy) / calib_bg.fy
+            d_c = np.stack([rx, ry, np.ones_like(rx)], axis=-1)
+            d_b = d_c @ R_bc.T
+            t_hit = (self.cfg.plate_top_z_m - o_b[2]) / d_b[..., 2]
+            xy_hit = o_b[:2] + t_hit[..., None] * d_b[..., :2]
+            rel = xy_hit - sample_xy[None, None, :]
+            in_bead = (np.abs(rel[..., 0]) <= 0.015) & (np.abs(rel[..., 1]) <= 0.00325)
+            patch = frame[r0:r1, c0:c1]
+            patch[in_bead] = np.clip(b_rgb * 0.50, 0, 255).astype(np.uint8)
+            frame[r0:r1, c0:c1] = patch
+            w_est = det_bg.estimate_bead_width_from_rgb(frame, nozzle_xy, tang)
+            self.assertIsNotNone(w_est, f"{bead_name} not detected!")
+            self.assertAlmostEqual(float(w_est), 6.50, delta=0.90, msg=f"{bead_name} shadow FWHM error: {w_est}")
+
+        # (d) Safe live --hover-dry-test air rehearsal: +40 mm clearance & 0.0 mm dispensed
+        env_dry = MuJoCoFR3RH5DG2Backend(
+            cfg=self.cfg, fill_ratio=0.50, dr_cfg=DomainRandomizationConfig(enabled=False),
+            enable_camera=True, update_visuals=False, start_mode="table_upright", seed=99,
+        )
+        pol_dry = PickAndCoatBottlePolicy(
+            cfg=self.cfg, kin=env_dry.kin, coat_mode="sim2real_neural",
+            checkpoint_path=self.cfg.policy_checkpoint, hover_dry_test_z_m=0.040,
+        )
+        lg_dry = run_episode(env_dry, pol_dry, self.cfg, max_steps=500, verbose=False)
+        env_dry.stop()
+        act_m = lg_dry["phase"] == "COAT_ACTIVE"
+        self.assertTrue(pol_dry.grasp_verified)
+        self.assertGreater(float(np.nanmin(lg_dry["true_nozzle_pos_m"][act_m, 2] - self.cfg.plate_top_z_m) * 1000.0), 40.0)
+        self.assertAlmostEqual(float(np.nanmax(lg_dry["true_bead_width_mm"][act_m])), 0.0, delta=0.05)
+
+        # (e) End-to-end real-hardware stress: R05 (0.55x torque + 2.5x damping + slow RS-485) & R08 (10-factor combined real workcell)
+        from bottle_squeeze_research.fr3_sim2real.stress_test_sim2real import build_real_hardware_stress_suite
+
+        rh_map = {sc["name"]: sc for sc in build_real_hardware_stress_suite(self.cfg)}
+        for sc_name in ("R05_tq0.55x_damp2.5x", "R08_all_real_combined"):
+            sc = rh_map[sc_name]
+            kind = sc["kind"]
+            env_r = MuJoCoFR3RH5DG2Backend(
+                self.cfg, start_mode=("table_upright" if kind == "pickup" else "in_hand"),
+                dr_cfg=sc["dr"], bottle_pickup_xy=sc["bxy"], enable_camera=True, update_visuals=False, seed=sc["seed"],
+            )
+            env_r.reset()
+            pol_r = (
+                PickAndCoatBottlePolicy(self.cfg, env_r.kin, coat_mode="sim2real_neural", checkpoint_path=self.cfg.policy_checkpoint)
+                if kind == "pickup"
+                else Sim2RealBottlePolicy(self.cfg, env_r.kin, mode="sim2real_neural", checkpoint_path=self.cfg.policy_checkpoint)
+            )
+            lg_r = run_episode(env_r, pol_r, self.cfg, max_steps=(700 if kind == "pickup" else 360), verbose=False)
+            met_r = compute_metrics(lg_r, self.cfg)
+            env_r.stop()
+            if kind == "pickup":
+                self.assertTrue(pol_r.grasp_verified, f"{sc_name} failed grasp!")
+            self.assertLess(met_r["mae_mm"], 1.80 if kind == "pickup" else 1.50, f"{sc_name} MAE too high: {met_r}")
+            self.assertGreater(met_r["min_nozzle_clear_mm"], 1.2, f"{sc_name} clearance too low: {met_r}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

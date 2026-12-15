@@ -1,4 +1,6 @@
-# Franka FR3 + RH5DG2 软瓶 Sim-to-Real 鲁棒性四代演进与未见多因子泛化报告（v1 → v2 → v3 → v4）
+# Franka FR3 + RH5DG2 软瓶 Sim-to-Real 鲁棒性五代演进与真机现实环境加固报告（v1 → v2 → v3 → v4 → v5）
+
+> **v5 真机部署前深度加固（Real-World Hardening）**：面向真实实验室的**复杂纹理桌面与手部阴影、任意颜色流体、未调平三脚架倾斜（±5°）、真机 FR3 腕力符号/±2.2 N 脉动/未归零偏置、真机 RH5DG2 低速 RS-485 串口（触觉 1–2 Hz / 角度 5 Hz）与极端接触力/弱力矩高阻尼差异**，我们逐行审计真机驱动与策略栈，一次性修复了 **9 项仅在真机暴露的关键隐患**（包括 `franky` `O_F_ext_hat_K` 符号反转、`CartesianImpedanceTracker` 启动期生命周期冲突、`CameraCalibration` 冻结类崩溃、硬编码深棕流体颜色、平面桌高倾斜误报障碍等），在新增的 **8 项真机现实失配极限压测（`R01–R08`）中全部 `8/8 = 100.0%` 通过（平均 MAE 仅 `0.87 mm`，10 因子真机工位全叠加 `R08` 低至 `0.52 mm` / 合格率 `94.9%`）**，同时在原有 **24 项固定 OOD 压测（`23/24 = 95.8%`）** 上保持 **100% 零退化**，自动化回归测试扩展至 **`12/12` 全通过**。
 
 > **核心结论**：针对 v3 在**10 因子并发随机的未见样本外泛化测试（Unseen Multi-Factor Concurrent Randomized Generalization）**中成功率偏低（`41.7%`，其中随机涂布仅 `25.0%`、平均 MAE `3.20 mm`）的核心短板，结合真实实验**采用倒置不自流出的非水状屈服介质**（$\text{visc} \in [0.78, 2.15]\times$、屈服压 $P_y \in [1.18, 2.25]\text{ kPa}$，如黄原胶凝胶、酱料、膏体、密封胶）的物理工况，我们提出并完整验证了 **v4 零压去皮本体-触觉网络 + 触觉增益不变运动学 Smith 闭环 + 抗飞点杂物解耦感知架构**：
 > - **48 组全新未见随机种子 10 因子并发泛化测试（`seed_base=5100` + 独立留出集 `seed_base=8200`）**：
@@ -117,9 +119,47 @@
 
 ---
 
-## 五、本地复现与 3D 交互检视命令
+## 五、v5 真机现实环境差异深度加固与 8 项真机失配极限压测
+
+在真机部署前，我们对 `real_backend.py`、`third_person_perception.py`、`policies.py`、`deploy_real.py` 以及配套灵巧手 ROS 2 驱动 `ws_rh5dg2`（`right.yaml` / `hand_node.cpp`）进行了全链路代码与物理协议审计，针对真实世界与仿真的 5 大差异完成了定向加固：
+
+1. **真实背景、光照阴影与任意颜色流体（`third_person_perception.py`）**：
+   - 彻底移除仿真硬编码的“深棕低亮度像素”胶条检测器，改为**空试片背景自动采帧 + 外翼分通道阴影/自动曝光归一化 + 切向 3 切片双线性采样 + 半高宽（FWHM）边缘提取**；在强噪声木纹/大理石背景与 `50%` 手掌重阴影下，白乳霜、红番茄酱、黄蜂蜜、绿凝胶 6.50 mm 胶条测量误差均 `< 0.5 mm`，空试片纯阴影误检严格 **`0.00 mm`**。
+   - 新增 **3D 非对称 IRLS 倾斜桌面平面拟合（最高容忍 ±10° 三脚架倾斜）**，避免真机桌面斜坡产生假杂物障碍；同时修复 `CameraCalibration` 冻结类导致真机 `CameraInfo` 回调崩溃（`FrozenInstanceError`）及非 `640×480` 分辨率射线查找表越界。
+2. **真机 FR3 力控符号、驱动生命周期与 ±2.2 N 力脉动（`real_backend.py` + `policies.py`）**：
+   - 依据 `franky`（`libfranka`）接口定义修复 `O_F_ext_hat_K` 符号反转（新增 `fr3_wrench_sign = -1.0` 并在 `preflight_real_check.py --verify-wrench-sign` 提供上电前 5 秒零动作手托验号）；
+   - 修复 `CartesianImpedanceTracker` 在 `__init__()` 提前启动后被 `move_to_start_pose_safely()` 抢占杀死的致命时序 Bug（改为首步 `send_action()` 惰性启动 + `period=None` 去重休眠 + 误差限幅与故障检测）；
+   - 自动在 `SCAN_DETECT` 静止空载去皮、在 `MOVE_PREGRASP` 稳态窗口估计 FR3 腕力脉动 `MAD+p90`，动态放宽 6 处腕力保护阈值并扩展称重整周期均值，彻底消除空中误停与未归零负载偏置。
+3. **真机 RH5DG2 低速 RS-485 串口（1–2 Hz 触觉 / 5 Hz 角度）与弱力矩高阻尼（`real_backend.py` + `policies.py`）**：
+   - 真机连接后自动下发 `mode_set=[0]*13`、`speed_set=[1000]*13`、`force_set=[800]*13` 寄存器初始化；
+   - 策略内置免配置 **RS-485 慢总线自动检测器（`slow_bus_detected`）**，自动启用低速接近、平滑运动学 Smith 超前与**弱力矩堵转衰减（`stall_track`）**、以及弯道入口非对称提前卸载，即便在 `ws_rh5dg2` 默认慢串口 + `0.25×` 极弱触觉 + `0.55×` 弱力矩 + `2.5×` 手指阻尼下仍保持亚毫米精度。
+4. **真机安全试运行工具链（`deploy_real.py` + `preflight_real_check.py` + `launch_real_workcell.sh`）**：
+   - 新增 `--hover-dry-test`（喷嘴离板 `+40 mm` 零挤压空中干跑演练）与 `--step-confirm`（每个关键物理阶段前人工回车确认，输入 `q` 或 `Ctrl+C` 立即安全停臂且保持手部抓紧不掉瓶）。
+
+### 8 项真机现实失配极限压测战绩（`real_hardware_v5_stress.json`）
+
+| 场景 ID | 真机现实失配工况 | 抓稳验证 | 慢总线自检 | 线宽 MAE | ±20% 合格率 | 弯角过冲 | 最小净空 | 判定 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `R01_fr3_ripple_2.2N` | 真机 FR3 ±2.2 N 力脉动 + ±2.0 N 未归零偏置 | `True` | `False` | **1.11 mm** | **70.0%** | **10.1%** | 12.9 mm | **PASS** |
+| `R02_rs485_1.5hz_5hz` | 真机 RH5DG2 低速串口（触觉 1.5 Hz + 角度 5 Hz） | `True` | `True` | **1.01 mm** | **70.3%** | **8.6%** | 12.3 mm | **PASS** |
+| `R03_tripod_5deg_tilt` | 未调平三脚架 ±5° 倾斜 + 30% 深度空洞 + 桌面杂物 | `True` | `False` | **0.98 mm** | **79.8%** | **18.4%** | 21.3 mm | **PASS** |
+| `R04_tac0.25x_slowbus` | 极弱触觉 0.25× 标度 + 1.5 Hz 串口慢总线 | `True` | `True` | **0.93 mm** | **71.5%** | 36.8% | 6.2 mm | **PASS** |
+| `R05_tq0.55x_damp2.5x` | 0.55× 弱力矩 + 2.5× 手指阻尼 + 硬瓶厚胶 + 慢总线 | `True` | `True` | **0.53 mm** | **87.8%** | **8.1%** | 6.6 mm | **PASS** |
+| `R06_tac3.0x_hot_slow` | 3.0× 高灵敏触觉过爆 + 1.6 N 脉动 + 慢总线 | `True` | `True` | **0.47 mm** | **95.4%** | **11.7%** | 7.5 mm | **PASS** |
+| `R07_stiff_thin_tilt` | Ø59 mm 细瓶 + 1.35× 强电机 + 4° 相机倾斜 + 慢总线 | `True` | `True` | **1.43 mm** | **63.1%** | **8.0%** | 7.5 mm | **PASS** |
+| `R08_all_real_combined` | **10 因子真机工位全叠加**（倾斜+脉动+偏置+慢串口+弱触觉+弱力矩高阻尼+杂物） | `True` | `True` | **0.52 mm** | **94.9%** | **11.3%** | 21.2 mm | **PASS** |
+| **8 项真机失配总计** | **全部 8/8 通过（原有 24 项固定 OOD `stress_v5_real_ready.json` 100% 零退化：`23/24 = 95.8%`）** | **100%** | — | **0.87 mm** | **79.1%** | **14.1%** | **≥6.2 mm** | **100.0% (8/8)** |
+
+---
+
+## 六、本地复现与 3D 交互检视命令
 
 ```bash
+# 0. 运行 v5 8 项真机现实失配极限压测（FR3 脉动/偏置 + 低速 RS-485 串口 + 5° 倾斜三脚架 + 弱力矩高阻尼 + 10 因子真机全叠加）
+CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  python3 -m bottle_squeeze_research.fr3_sim2real.stress_test_sim2real \
+  --real-hardware-stress --tag v5_real_ready
+
 # 1. 运行两套独立全新种子的 48 组未见多因子并发泛化测试（5100 + 留出集 8200）
 CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   python3 -m bottle_squeeze_research.fr3_sim2real.stress_test_sim2real \
@@ -131,22 +171,12 @@ CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   --random-generalization 24 --gen-seed-base 8200 \
   --gen-out bottle_squeeze_research/fr3_sim2real/results/generalization_v4_heldout_8200.json
 
-# 2. 复现 24 项极限对抗压测与 v1 -> v2 -> v3 -> v4 四代 + 48 组泛化对比看板
+# 2. 复现 24 项极限对抗压测（v5 零退化验证）
 CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   python3 -m bottle_squeeze_research.fr3_sim2real.stress_test_sim2real \
-  --tag v4_multifactor --out bottle_squeeze_research/fr3_sim2real/results/stress_v4_multifactor.json
+  --tag v5_real_ready --out bottle_squeeze_research/fr3_sim2real/results/stress_v5_real_ready.json
 
-python3 -m bottle_squeeze_research.fr3_sim2real.stress_test_sim2real \
-  --compare-json bottle_squeeze_research/fr3_sim2real/results/stress_v1_baseline.json \
-                 bottle_squeeze_research/fr3_sim2real/results/stress_v2_robust.json \
-                 bottle_squeeze_research/fr3_sim2real/results/stress_v3_coadaptive.json \
-                 bottle_squeeze_research/fr3_sim2real/results/stress_v4_multifactor.json \
-  --compare-gen-json bottle_squeeze_research/fr3_sim2real/results/generalization_v3_24seeds.json \
-                     bottle_squeeze_research/fr3_sim2real/results/generalization_v4_24seeds.json \
-                     bottle_squeeze_research/fr3_sim2real/results/generalization_v4_heldout_8200.json \
-  --plot-out bottle_squeeze_research/fr3_sim2real/results/fig_sim2real_robustness_comparison.png
-
-# 3. 运行全套 11/11 项 Sim-to-Real 自动化单元测试
+# 3. 运行全套 12/12 项 Sim-to-Real 自动化单元测试（含 test_12 真机倾斜平面/阴影任意色线宽/空中干跑/真机失配端到端断言）
 CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   python3 -m unittest discover -s bottle_squeeze_research/fr3_sim2real/tests -v
 ```

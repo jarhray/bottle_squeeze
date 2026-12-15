@@ -27,7 +27,7 @@ import numpy as np
 from .config import WorkcellConfig
 
 
-@dataclass(frozen=True)
+@dataclass
 class CameraCalibration:
     """Intrinsic + extrinsic camera model in OpenCV convention (`T_base_cam_opencv`)."""
 
@@ -146,6 +146,8 @@ class BottleDetection3D:
     bbox_uv: Tuple[int, int, int, int] = (0, 0, 0, 0)  # (u_min, v_min, u_max, v_max) in image px
     # Non-bottle tabletop obstacle points (M, 3) in FR3 base frame (pure RGB-D, zero privileged state!)
     obstacle_pts_base: Optional[np.ndarray] = None
+    table_tilt_deg: float = 0.0
+    reason: str = ""
 
 
 class ThirdPersonBottleDetector:
@@ -169,14 +171,80 @@ class ThirdPersonBottleDetector:
         self.nom_radius_m = 0.033
         self.nom_height_m = 0.225
 
-        # Precompute pixel ray unit grid for fast vectorized unprojection (< 2 ms per 640x480 frame!)
-        u = np.arange(self.calib.width, dtype=np.float64)
-        v = np.arange(self.calib.height, dtype=np.float64)
+        # Optional real-workcell clean background references (captured while plate/table is empty!)
+        self._plate_bg_frames: list[np.ndarray] = []
+        self.plate_bg_rgb: Optional[np.ndarray] = None
+        self._table_bg_depth_frames: list[np.ndarray] = []
+        self.table_bg_depth_m: Optional[np.ndarray] = None
+
+        self._grid_sig: Optional[Tuple[int, int, float, float, float, float]] = None
+        self._ensure_ray_grid(self.calib.height, self.calib.width)
+
+    def _ensure_ray_grid(self, height: int, width: int) -> None:
+        """Rebuild vectorized pixel ray grid whenever real D455 CameraInfo or resolution changes."""
+        h, w = int(height), int(width)
+        # Scale intrinsics proportionally if incoming frame resolution differs from calib.width/height
+        sx = w / max(1.0, float(self.calib.width))
+        sy = h / max(1.0, float(self.calib.height))
+        fx = float(self.calib.fx) * sx
+        fy = float(self.calib.fy) * sy
+        cx = float(self.calib.cx) * sx
+        cy = float(self.calib.cy) * sy
+        sig = (h, w, round(fx, 4), round(fy, 4), round(cx, 4), round(cy, 4))
+        if sig == self._grid_sig:
+            return
+        u = np.arange(w, dtype=np.float64)
+        v = np.arange(h, dtype=np.float64)
         uu, vv = np.meshgrid(u, v)
         self._u_grid = uu
         self._v_grid = vv
-        self._x_ray = (uu - self.calib.cx) / self.calib.fx
-        self._y_ray = (vv - self.calib.cy) / self.calib.fy
+        self._x_ray = (uu - cx) / max(1e-6, fx)
+        self._y_ray = (vv - cy) / max(1e-6, fy)
+        self._grid_sig = sig
+
+    def update_intrinsics(self, width: int, height: int, fx: float, fy: float, cx: float, cy: float) -> None:
+        """Safely update camera intrinsics from live ROS 2 CameraInfo and refresh ray LUT."""
+        self.calib.width = int(width)
+        self.calib.height = int(height)
+        self.calib.fx = float(fx)
+        self.calib.fy = float(fy)
+        self.calib.cx = float(cx)
+        self.calib.cy = float(cy)
+        self._ensure_ray_grid(self.calib.height, self.calib.width)
+
+    def capture_plate_background(self, rgb: np.ndarray, max_frames: int = 5) -> None:
+        """
+        Accumulate clean empty-plate RGB reference frames (e.g. during SCAN_DETECT / preflight) so
+        `estimate_bead_width_from_rgb` works on ANY real background, lighting, hand shadow, & fluid color!
+        """
+        if rgb is None or rgb.ndim != 3 or rgb.shape[2] < 3:
+            return
+        frame = rgb[:, :, :3].astype(np.float32)
+        if self._plate_bg_frames and self._plate_bg_frames[0].shape != frame.shape:
+            self._plate_bg_frames.clear()
+        if len(self._plate_bg_frames) < max_frames:
+            self._plate_bg_frames.append(frame)
+        else:
+            self._plate_bg_frames.pop(0)
+            self._plate_bg_frames.append(frame)
+        self.plate_bg_rgb = np.median(np.stack(self._plate_bg_frames, axis=0), axis=0).astype(np.float32)
+
+    def capture_table_background(self, depth_m: np.ndarray, max_frames: int = 5) -> None:
+        """Optional empty-table depth snapshot to suppress static lab-bench fixtures outside the bottle."""
+        if depth_m is None or depth_m.ndim != 2:
+            return
+        d = depth_m.astype(np.float32)
+        if self._table_bg_depth_frames and self._table_bg_depth_frames[0].shape != d.shape:
+            self._table_bg_depth_frames.clear()
+        if len(self._table_bg_depth_frames) < max_frames:
+            self._table_bg_depth_frames.append(d)
+        else:
+            self._table_bg_depth_frames.pop(0)
+            self._table_bg_depth_frames.append(d)
+        stack = np.stack(self._table_bg_depth_frames, axis=0)
+        valid = np.isfinite(stack) & (stack > 0.15) & (stack < 2.50)
+        med = np.where(np.any(valid, axis=0), np.nanmedian(np.where(valid, stack, np.nan), axis=0), 0.0)
+        self.table_bg_depth_m = med.astype(np.float32)
 
     def _despeckle_depth_strided(self, depth_m: np.ndarray, stride: int = 2) -> np.ndarray:
         """
@@ -219,6 +287,7 @@ class ThirdPersonBottleDetector:
         despeckle: bool = True,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Unproject metric depth image (H, W) -> (pts_base Nx3, u_idx N, v_idx N) using `stride`."""
+        self._ensure_ray_grid(depth_m.shape[0], depth_m.shape[1])
         d = self._despeckle_depth_strided(depth_m, stride=stride) if despeckle else depth_m[::stride, ::stride].astype(np.float64)
         xr = self._x_ray[::stride, ::stride]
         yr = self._y_ray[::stride, ::stride]
@@ -320,6 +389,73 @@ class ThirdPersonBottleDetector:
             return pts, u_roi, v_roi
         return pts[best_idxs], u_roi[best_idxs], v_roi[best_idxs]
 
+    @staticmethod
+    def _fit_table_plane(
+        pts_tbl: np.ndarray,
+        z_table_cfg: float,
+        x_ref: float,
+        y_ref: float,
+        z_flat_override: Optional[float] = None,
+    ) -> Tuple[float, float, float, float]:
+        """
+        Robust IRLS 3D tabletop plane fit: z_plane(x, y) = a*(x - x_ref) + b*(y - y_ref) + c.
+        Absorbs real tripod pitch/roll tilt up to ±10 deg so a tilted real table NEVER produces fake
+        clutter obstacles or biased bottle height, while collapsing cleanly to flat (a=b=0) on level tables!
+        Returns `(a, b, c, tilt_deg)`.
+        """
+        z_flat = float(z_flat_override) if z_flat_override is not None else float(z_table_cfg)
+        if len(pts_tbl) < 60:
+            return 0.0, 0.0, z_flat, 0.0
+        if z_flat_override is None:
+            flat_band = np.abs(pts_tbl[:, 2] - z_table_cfg) <= 0.040
+            pts_flat_z = pts_tbl[flat_band, 2] if int(np.sum(flat_band)) >= 60 else pts_tbl[:, 2]
+            z_flat = float(np.clip(np.percentile(pts_flat_z, 18), z_table_cfg - 0.030, z_table_cfg + 0.030))
+        # Per-4cm-cell lower envelope eliminates bottle base & clutter boxes from tilting the table fit!
+        cell = 0.04
+        ij = np.floor(pts_tbl[:, :2] / cell).astype(np.int32)
+        buckets: dict[Tuple[int, int], list[int]] = {}
+        for idx, (ci, cj) in enumerate(ij):
+            k = (int(ci), int(cj))
+            if k in buckets:
+                buckets[k].append(idx)
+            else:
+                buckets[k] = [idx]
+        env_pts = []
+        for idxs in buckets.values():
+            if len(idxs) >= 4:
+                sub = pts_tbl[idxs]
+                z15 = float(np.percentile(sub[:, 2], 15))
+                env_pts.append([float(np.median(sub[:, 0])), float(np.median(sub[:, 1])), z15])
+        if len(env_pts) < 6:
+            return 0.0, 0.0, z_flat, 0.0
+
+        ep = np.asarray(env_pts, dtype=np.float64)
+        X = np.column_stack([ep[:, 0] - x_ref, ep[:, 1] - y_ref, np.ones(len(ep), dtype=np.float64)])
+        z = ep[:, 2]
+        w = np.ones(len(ep), dtype=np.float64)
+        coef = np.array([0.0, 0.0, z_flat], dtype=np.float64)
+        for _ in range(4):
+            Xw = X * w[:, None]
+            try:
+                coef, _, _, _ = np.linalg.lstsq(Xw, z * w, rcond=None)
+            except np.linalg.LinAlgError:
+                return 0.0, 0.0, z_flat, 0.0
+            res = z - (X @ coef)
+            # Asymmetric down-weighting: objects sit ABOVE table (res > 0), table sits at floor!
+            scale = max(0.004, 1.4826 * float(np.median(np.abs(res))))
+            w = np.where(res > 0.008, 0.08, 1.0 / (1.0 + (res / (1.8 * scale)) ** 2))
+
+        a, b, c = float(coef[0]), float(coef[1]), float(coef[2])
+        slope = math.hypot(a, b)
+        tilt_deg = math.degrees(math.atan(slope))
+        # Reject absurd slopes (> 10 deg) or non-physical table offsets
+        if slope > math.tan(math.radians(10.0)) or abs(c - z_table_cfg) > 0.045:
+            return 0.0, 0.0, z_flat, 0.0
+        # Keep truly flat surfaces (< 0.45 deg) exact to preserve zero-regression flat-table stability
+        if tilt_deg < 0.45:
+            return 0.0, 0.0, z_flat, 0.0
+        return a, b, c, tilt_deg
+
     def detect_bottle(
         self,
         rgb: np.ndarray,
@@ -330,8 +466,8 @@ class ThirdPersonBottleDetector:
         """
         Robust Sim-to-Real 3D bottle localization from third-person RGB-D:
           1. 3x3 valid-only depth despeckling (kills flying pixels & infills translucent LDPE holes!)
-          2. Online table-plane Z estimation (absorbs +-25 mm table height mismatch!)
-          3. 2D connected-component clustering + bottle geometric prior scoring (rejects tabletop clutter!)
+          2. Online 3D tilted tabletop plane fit (absorbs ±25 mm table Z shift AND ±10 deg tripod tilt!)
+          3. 2D connected-component clustering + 85th-pct anti-flying-pixel gate + upper-crown clutter split
           4. Adaptive half-cylinder front-surface compensation (adapts to Ø56..78 mm bottles!)
         """
         d_use = depth_m
@@ -340,13 +476,24 @@ class ThirdPersonBottleDetector:
             valid_raw = np.isfinite(depth_m) & (depth_m > 0.15) & (depth_m < 2.50)
             d_use = np.where(valid_raw, depth_m + gen.normal(0.0, depth_noise_std_m, size=depth_m.shape), 0.0)
 
+        # Optional static lab-bench background depth masking (keeps pixels significantly closer than empty background)
+        if self.table_bg_depth_m is not None and self.table_bg_depth_m.shape == d_use.shape:
+            bg_v = (self.table_bg_depth_m > 0.15) & (self.table_bg_depth_m < 2.50)
+            d_v = np.isfinite(d_use) & (d_use > 0.15) & (d_use < 2.50)
+            # Keep foreground objects (> 18 mm closer than static background) AND tabletop floor points
+            # so table plane fitting still sees the tabletop cleanly!
+            is_static_wall = bg_v & d_v & (np.abs(d_use - self.table_bg_depth_m) < 0.015) & (d_use > 1.35)
+            d_use = np.where(is_static_wall, 0.0, d_use)
+
         pts_base, u_all, v_all = self.unproject_depth_to_base(d_use, stride=2, despeckle=True)
         x_lo, x_hi = self.cfg.pickup_zone_x_range_m
         y_lo, y_hi = self.cfg.pickup_zone_y_range_m
+        x_ref = 0.5 * (x_lo + x_hi)
+        y_ref = 0.5 * (y_lo + y_hi)
         z_table_cfg = float(self.cfg.pickup_table_z_m)
 
-        # Online table-plane Z estimation around pickup zone (absorbs +-25 mm real table height offset!)
-        tbl_mask = (
+        # Online 3D tabletop plane fit around pickup zone (absorbs ±25 mm Z mismatch & ±10 deg tripod tilt!)
+        flat_tbl_mask = (
             (pts_base[:, 0] >= x_lo - 0.04)
             & (pts_base[:, 0] <= x_hi + 0.04)
             & (pts_base[:, 1] >= y_lo - 0.04)
@@ -354,10 +501,25 @@ class ThirdPersonBottleDetector:
             & (pts_base[:, 2] >= z_table_cfg - 0.040)
             & (pts_base[:, 2] <= z_table_cfg + 0.040)
         )
-        if np.sum(tbl_mask) >= 60:
-            z_table = float(np.clip(np.percentile(pts_base[tbl_mask, 2], 18), z_table_cfg - 0.030, z_table_cfg + 0.030))
-        else:
-            z_table = z_table_cfg
+        z_flat_exact = (
+            float(np.clip(np.percentile(pts_base[flat_tbl_mask, 2], 18), z_table_cfg - 0.030, z_table_cfg + 0.030))
+            if int(np.sum(flat_tbl_mask)) >= 60
+            else z_table_cfg
+        )
+        tbl_mask = (
+            (pts_base[:, 0] >= x_lo - 0.05)
+            & (pts_base[:, 0] <= x_hi + 0.05)
+            & (pts_base[:, 1] >= y_lo - 0.05)
+            & (pts_base[:, 1] <= y_hi + 0.05)
+            & (pts_base[:, 2] >= z_table_cfg - 0.055)
+            & (pts_base[:, 2] <= z_table_cfg + 0.055)
+        )
+        pl_a, pl_b, pl_c, tilt_deg = self._fit_table_plane(
+            pts_base[tbl_mask], z_table_cfg, x_ref, y_ref, z_flat_override=z_flat_exact
+        )
+        z_plane_all = pl_a * (pts_base[:, 0] - x_ref) + pl_b * (pts_base[:, 1] - y_ref) + pl_c
+        h_above_tbl = pts_base[:, 2] - z_plane_all
+        z_table = float(pl_c)
 
         # Slightly expanded XY margin (+28 mm) so coarse tripod error up to +-25 mm never clips the bottle!
         in_roi = (
@@ -365,8 +527,8 @@ class ThirdPersonBottleDetector:
             & (pts_base[:, 0] <= x_hi + 0.028)
             & (pts_base[:, 1] >= y_lo - 0.028)
             & (pts_base[:, 1] <= y_hi + 0.028)
-            & (pts_base[:, 2] >= z_table + 0.018)
-            & (pts_base[:, 2] <= z_table + 0.285)
+            & (h_above_tbl >= 0.018)
+            & (h_above_tbl <= 0.285)
         )
         pts = pts_base[in_roi]
         u_roi = u_all[in_roi]
@@ -385,10 +547,17 @@ class ThirdPersonBottleDetector:
                 is_upright=True,
                 n_points=len(pts),
                 confidence=0.0,
+                table_tilt_deg=tilt_deg,
+                reason=f"only {len(pts)} foreground depth points in pickup ROI (need >= 25)",
             )
 
+        # Level Z relative to fitted plane during clustering so tilted tripod cameras NEVER skew cluster heights!
+        pts_lvl = pts.copy()
+        if tilt_deg >= 0.45:
+            pts_lvl[:, 2] = h_above_tbl[in_roi] + z_table
+
         # Connected-component clustering with bottle shape prior rejects clutter boxes & flying-pixel blobs!
-        pts_c, u_c, v_c = self._select_bottle_cluster(pts, u_roi, v_roi, z_table, self.nom_height_m)
+        pts_c, u_c, v_c = self._select_bottle_cluster(pts_lvl, u_roi, v_roi, z_table, self.nom_height_m)
         # Tight radial clean-up around selected bottle cluster median
         med_xy = np.median(pts_c[:, :2], axis=0)
         dist_med = np.linalg.norm(pts_c[:, :2] - med_xy[None, :], axis=1)
@@ -430,6 +599,9 @@ class ThirdPersonBottleDetector:
         lat_center = 0.5 * (float(np.percentile(proj_perp, 97)) + float(np.percentile(proj_perp, 3)))
         center_xy = cam_xy + center_dist * view_unit + lat_center * perp_unit
 
+        # Local tabletop Z directly under the detected bottle axis (accounts for tilted tripod!)
+        z_bot_local = float(pl_a * (center_xy[0] - x_ref) + pl_b * (center_xy[1] - y_ref) + pl_c)
+
         # Upright vs inverted detection: compare top 30 mm (pointed nozzle) vs bottom 55 mm (flat base)
         top_band = pts_c[pts_c[:, 2] >= z_top - 0.030]
         bot_band = pts_c[pts_c[:, 2] <= z_bot + 0.055]
@@ -440,22 +612,20 @@ class ThirdPersonBottleDetector:
         else:
             is_upright = True
 
-        # Ground-anchored midpoint using online-estimated table Z + blended bottle height!
+        # Ground-anchored midpoint using local fitted tabletop Z + blended bottle height!
         h_use = 0.65 * self.nom_height_m + 0.35 * float(np.clip(h_est, 0.18, 0.255))
-        z_mid = z_table + 0.5 * h_use
+        z_mid = z_bot_local + 0.5 * h_use
         conf = float(np.clip(min(len(pts_c) / 220.0, 1.0) * (1.0 - abs(h_est - self.nom_height_m) / 0.16), 0.1, 1.0))
         bbox = (int(np.min(u_c)), int(np.min(v_c)), int(np.max(u_c)), int(np.max(v_c)))
 
-        # Extract non-bottle tabletop clutter/obstacle points around the bottle from the SAME RGB-D cloud
-        # (excludes bottle cylinder r < r_use + 24 mm, excludes coating plate z <= 24 mm, and voxel-filters
-        # cells with >= 4 points so depth-noise flying pixels never trigger false obstacles!)
+        # Extract non-bottle tabletop clutter/obstacle points relative to the fitted 3D tabletop plane!
         obs_mask = (
             (pts_base[:, 0] >= center_xy[0] - 0.36)
             & (pts_base[:, 0] <= center_xy[0] + 0.36)
             & (pts_base[:, 1] >= center_xy[1] - 0.36)
             & (pts_base[:, 1] <= center_xy[1] + 0.36)
-            & (pts_base[:, 2] >= z_table + 0.025)
-            & (pts_base[:, 2] <= z_table + 0.32)
+            & (h_above_tbl >= 0.025)
+            & (h_above_tbl <= 0.32)
         )
         obs_cand = pts_base[obs_mask]
         obstacle_pts: Optional[np.ndarray] = None
@@ -485,8 +655,8 @@ class ThirdPersonBottleDetector:
         return BottleDetection3D(
             valid=True,
             center_xy_m=center_xy.astype(np.float64),
-            base_z_m=z_table,
-            top_z_m=z_top,
+            base_z_m=z_bot_local,
+            top_z_m=z_bot_local + h_est,
             midpoint_xyz_m=np.array([center_xy[0], center_xy[1], z_mid], dtype=np.float64),
             estimated_radius_m=float(r_use),
             is_upright=is_upright,
@@ -494,7 +664,62 @@ class ThirdPersonBottleDetector:
             confidence=conf,
             bbox_uv=bbox,
             obstacle_pts_base=obstacle_pts,
+            table_tilt_deg=tilt_deg,
+            reason="ok",
         )
+
+    @staticmethod
+    def _sample_bilinear(img: np.ndarray, u: float, v: float) -> np.ndarray:
+        """Sub-pixel bilinear RGB sample (preserves sharp bead edges at 0.8-1.0 m camera distance!)."""
+        H, W = img.shape[:2]
+        u_c = float(np.clip(u, 0.0, W - 1.001))
+        v_c = float(np.clip(v, 0.0, H - 1.001))
+        x0, y0 = int(u_c), int(v_c)
+        x1, y1 = min(W - 1, x0 + 1), min(H - 1, y0 + 1)
+        wx, wy = u_c - x0, v_c - y0
+        p00 = img[y0, x0, :3].astype(np.float64)
+        p10 = img[y0, x1, :3].astype(np.float64)
+        p01 = img[y1, x0, :3].astype(np.float64)
+        p11 = img[y1, x1, :3].astype(np.float64)
+        return (1.0 - wy) * ((1.0 - wx) * p00 + wx * p10) + wy * ((1.0 - wx) * p01 + wx * p11)
+
+    @staticmethod
+    def _extract_center_contiguous_width_mm(offsets_m: np.ndarray, hits: np.ndarray) -> float:
+        """
+        Extract ONLY the contiguous bead segment crossing near the nozzle centerline (|center| <= 4.5 mm),
+        ignoring isolated 1-pixel noise spikes or background scratches/shadows out on the plate wings!
+        """
+        if len(hits) < 3 or not np.any(hits):
+            return 0.0
+        # Fill 1-pixel specular highlight pinholes inside the bead
+        h = hits.astype(bool).copy()
+        for k in range(1, len(h) - 1):
+            if h[k - 1] and h[k + 1]:
+                h[k] = True
+        best_span_mm = 0.0
+        best_dist = 1e9
+        i = 0
+        n = len(h)
+        while i < n:
+            if not h[i]:
+                i += 1
+                continue
+            j = i
+            while j < n and h[j]:
+                j += 1
+            run_len = j - i
+            if run_len >= 2:
+                o_lo = float(offsets_m[i])
+                o_hi = float(offsets_m[j - 1])
+                c_off = 0.5 * (o_lo + o_hi)
+                # Must lie near the projected nozzle trail (allows up to ±5 mm extrinsic projection offset)
+                if abs(c_off) <= 0.0055 or (o_lo <= 0.003 and o_hi >= -0.003):
+                    d_c = abs(c_off)
+                    if d_c < best_dist:
+                        best_dist = d_c
+                        best_span_mm = (o_hi - o_lo) * 1000.0
+            i = j
+        return float(np.clip(best_span_mm, 0.0, 20.0))
 
     def estimate_bead_width_from_rgb(
         self,
@@ -503,45 +728,112 @@ class ThirdPersonBottleDetector:
         tangent_xy_base: Sequence[float],
     ) -> Optional[float]:
         """
-        Estimate deposited dark-liquid bead width (mm) right behind the moving nozzle directly from
-        the third-person RGB image by sampling pixel intensity across the plate surface at z=plate_top_z_m!
+        Real-Background & Any-Fluid-Color Shadow-Invariant Bead Width Estimator (mm):
+          - Mode 1 (RECOMMENDED on real workcells): When `capture_plate_background(rgb)` has recorded the
+            empty test plate, normalizes moving hand shadows & auto-exposure via outer-wing intensity ratios
+            and detects ANY fluid color (white cream, yellow gel, red sauce, dark paste, clear sheen) on ANY
+            real background (wood, aluminum, textured lab bench, dark mat) using RGB + chromaticity contrast!
+          - Mode 2 (No-background fallback): Computes local contrast against the clean outer plate wings
+            (`|off| >= 11 mm`) so ANY fluid color contrasting with the plate still works without hardcoding!
         """
         nx, ny = float(nozzle_xy_base[0]), float(nozzle_xy_base[1])
         tx, ty = float(tangent_xy_base[0]), float(tangent_xy_base[1])
         tn = math.hypot(tx, ty)
-        if tn < 1e-6:
+        if tn < 1e-6 or rgb is None or rgb.ndim != 3:
             return None
         tx, ty = tx / tn, ty / tn
-        # Sample 12 mm behind the nozzle so the bottle/nozzle tip doesn't occlude the bead!
+        # Sample 12 mm behind the nozzle so the bottle/nozzle tip doesn't occlude the freshly laid bead!
         cx = nx - 0.012 * tx
         cy = ny - 0.012 * ty
         pz = float(self.cfg.plate_top_z_m) + 0.001
-        # Normal perpendicular to bead tangent
         px, py = -ty, tx
 
-        # Probe 41 points across [-12 mm, +12 mm] normal to the bead
-        offsets = np.linspace(-0.012, 0.012, 41)
-        dark_hits = []
+        # Probe 61 points across [-15 mm, +15 mm] (0.5 mm spacing)
+        offsets = np.linspace(-0.015, 0.015, 61)
         H, W = rgb.shape[:2]
+        use_bg = self.plate_bg_rgb is not None and self.plate_bg_rgb.shape[:2] == (H, W)
+        # Keep intrinsics aligned with incoming RGB resolution
+        sx = W / max(1.0, float(self.calib.width))
+        sy = H / max(1.0, float(self.calib.height))
+
+        valid_offs = []
+        cur_samples = []
+        bg_samples = []
+        # Average 3 longitudinal slices along the bead tangent (10.5, 12.0, 13.5 mm behind nozzle):
+        # kills real camera shot noise with ZERO transverse width blur/dilation!
+        long_backs = (0.0105, 0.0120, 0.0135)
         for off in offsets:
-            proj = self.calib.project_base_point([cx + off * px, cy + off * py, pz])
-            if proj is None:
-                continue
-            u, v, _ = proj
-            ui, vi = int(round(u)), int(round(v))
-            if 0 <= ui < W and 0 <= vi < H:
-                pix = rgb[vi, ui].astype(np.float64)
-                # Dark dyed liquid bead has low luminance and warm-brown tint vs bright grey plate / cyan guide
-                lum = 0.299 * pix[0] + 0.587 * pix[1] + 0.114 * pix[2]
-                is_dark_bead = lum < 95.0 and (pix[0] >= pix[2] - 8.0)
-                dark_hits.append((off, is_dark_bead))
-        if not dark_hits:
+            c_acc = []
+            b_acc = []
+            for bk in long_backs:
+                proj = self.calib.project_base_point([nx - bk * tx + off * px, ny - bk * ty + off * py, pz])
+                if proj is None:
+                    continue
+                u, v, _ = proj
+                uf, vf = u * sx, v * sy
+                if 0.0 <= uf < (W - 1.0) and 0.0 <= vf < (H - 1.0):
+                    c_acc.append(self._sample_bilinear(rgb, uf, vf))
+                    if use_bg and self.plate_bg_rgb is not None:
+                        b_acc.append(self._sample_bilinear(self.plate_bg_rgb, uf, vf))
+            if c_acc:
+                valid_offs.append(float(off))
+                cur_samples.append(np.median(np.stack(c_acc, axis=0), axis=0))
+                if use_bg and b_acc:
+                    bg_samples.append(np.median(np.stack(b_acc, axis=0), axis=0))
+        if len(valid_offs) < 15:
             return None
-        in_bead = [off for off, hit in dark_hits if hit]
-        if len(in_bead) < 2:
-            return 0.0
-        width_mm = (max(in_bead) - min(in_bead)) * 1000.0
-        return float(np.clip(width_mm, 0.0, 20.0))
+
+        offs_arr = np.asarray(valid_offs, dtype=np.float64)
+        cur_arr = np.asarray(cur_samples, dtype=np.float64)  # (M, 3)
+        wing_mask = np.abs(offs_arr) >= 0.0105
+
+        if use_bg and len(bg_samples) == len(valid_offs) and int(np.sum(wing_mask)) >= 6:
+            bg_arr = np.asarray(bg_samples, dtype=np.float64)
+            # Outer-wing per-channel shadow & auto-exposure gain normalization (cancels moving hand shadows!)
+            cur_w = np.median(cur_arr[wing_mask], axis=0)
+            bg_w = np.median(bg_arr[wing_mask], axis=0)
+            g_shadow = np.clip(cur_w / np.maximum(bg_w, 12.0), 0.32, 2.40)
+            bg_adj = bg_arr * g_shadow[None, :]
+            d_rgb = np.linalg.norm(cur_arr - bg_adj, axis=1)
+            # Chromaticity difference (completely invariant to uneven local shadow gradients!)
+            chr_cur = cur_arr / (np.sum(cur_arr, axis=1, keepdims=True) + 20.0)
+            chr_bg = bg_arr / (np.sum(bg_arr, axis=1, keepdims=True) + 20.0)
+            d_chr = 210.0 * np.linalg.norm(chr_cur - chr_bg, axis=1)
+            score = np.maximum(d_rgb, d_chr)
+            s_wing = score[wing_mask]
+            med_w = float(np.median(s_wing))
+            mad_w = 1.4826 * float(np.median(np.abs(s_wing - med_w)))
+            thr_det = max(24.0, med_w + 3.8 * max(mad_w, 3.0))
+            center_mask = np.abs(offs_arr) <= 0.0055
+            peak_c = float(np.max(score[center_mask])) if np.any(center_mask) else 0.0
+            if peak_c <= thr_det:
+                return 0.0
+            # Half-maximum (FWHM) edge threshold eliminates bilinear/defocus edge bloom across arbitrary fluid contrast!
+            thr_fwhm = max(thr_det, med_w + 0.48 * (peak_c - med_w))
+            hits = score > thr_fwhm
+            return self._extract_center_contiguous_width_mm(offs_arr, hits)
+
+        # Mode 2 (No empty-plate reference): wing-relative local contrast (works for ANY contrasting fluid color!)
+        if int(np.sum(wing_mask)) >= 6:
+            ref_rgb = np.median(cur_arr[wing_mask], axis=0)
+            d_loc = np.linalg.norm(cur_arr - ref_rgb[None, :], axis=1)
+            w_dists = d_loc[wing_mask]
+            if float(np.percentile(w_dists, 80)) < 34.0:
+                med_w = float(np.median(w_dists))
+                mad_w = 1.4826 * float(np.median(np.abs(w_dists - med_w)))
+                thr_det = max(26.0, med_w + 4.0 * max(mad_w, 3.5))
+                center_mask = np.abs(offs_arr) <= 0.0055
+                peak_c = float(np.max(d_loc[center_mask])) if np.any(center_mask) else 0.0
+                if peak_c <= thr_det:
+                    return 0.0
+                thr_fwhm = max(thr_det, med_w + 0.48 * (peak_c - med_w))
+                hits = d_loc > thr_fwhm
+                return self._extract_center_contiguous_width_mm(offs_arr, hits)
+
+        # Final legacy dark-bead fallback if both wings are heavily occluded
+        lum = 0.299 * cur_arr[:, 0] + 0.587 * cur_arr[:, 1] + 0.114 * cur_arr[:, 2]
+        hits = (lum < 95.0) & (cur_arr[:, 0] >= cur_arr[:, 2] - 8.0)
+        return self._extract_center_contiguous_width_mm(offs_arr, hits)
 
 
 def render_detection_overlay(

@@ -123,6 +123,9 @@
   "hand_namespace": "/inspire/right",
   "hand_use_skip_mask_for_hold": false,
   "hand_empty_mass_tare_n": 0.0,
+  "fr3_wrench_sign": -1.0,
+  "hand_init_speed_raw": 1000,
+  "hand_init_force_raw": 800,
   "policy_checkpoint": "checkpoints/sim2real_tactile_policy.pt",
   "_PORTABLE_PATH_FIELDS": [
     "fr3_urdf",

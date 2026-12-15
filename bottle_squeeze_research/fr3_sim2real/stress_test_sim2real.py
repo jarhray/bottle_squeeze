@@ -1367,11 +1367,202 @@ def render_ood_showcase(
         print(f"[Saved] 4-Scenario OOD Showcase Storyboard -> {out_storyboard}")
 
 
+def build_real_hardware_stress_suite(cfg: WorkcellConfig) -> List[Dict[str, Any]]:
+    """8 extreme real-hardware mismatch scenarios (FR3 wrench ripple/bias, 1.5-2 Hz RS-485 bus, 5° tripod tilt, 0.25x-3.0x tactile, 0.55x torque + 2.5x damping)."""
+    clutter = ((0.395, -0.320, 0.035, 0.035, 0.045), (0.580, -0.335, 0.040, 0.028, 0.038))
+    return [
+        {
+            "name": "R01_fr3_ripple_2.2N",
+            "kind": "pickup",
+            "label": "真机FR3 ±2.2N力脉动+±2.0N未归零偏置",
+            "bxy": None,
+            "seed": 101,
+            "dr": DomainRandomizationConfig(
+                enabled=True, fill_ratio_range=(0.50, 0.50),
+                wrist_force_ripple_n=2.2, wrist_force_bias_std_n=2.0,
+            ),
+        },
+        {
+            "name": "R02_rs485_1.5hz_5hz",
+            "kind": "pickup",
+            "label": "真机RH5DG2低速串口(触觉1.5Hz+角度5Hz)",
+            "bxy": None,
+            "seed": 102,
+            "dr": DomainRandomizationConfig(
+                enabled=True, fill_ratio_range=(0.50, 0.50),
+                touch_update_hz=1.5, hand_angle_update_hz=5.0,
+            ),
+        },
+        {
+            "name": "R03_tripod_5deg_tilt",
+            "kind": "pickup",
+            "label": "未精准标定三脚架±5°倾斜+30%空洞+杂物",
+            "bxy": (0.495, -0.240),
+            "seed": 103,
+            "dr": DomainRandomizationConfig(
+                enabled=True, fill_ratio_range=(0.50, 0.50), pickup_xy_jitter_m=(0.0, 0.0),
+                forced_cam_extrinsic_rot_rad=(float(np.deg2rad(5.0)), float(np.deg2rad(-4.5)), 0.02),
+                cam_depth_dropout_prob=0.30, distractor_boxes=clutter,
+            ),
+        },
+        {
+            "name": "R04_tac0.25x_slowbus",
+            "kind": "coat",
+            "label": "极弱触觉0.25×标度+1.5Hz串口慢总线",
+            "bxy": None,
+            "seed": 104,
+            "dr": DomainRandomizationConfig(
+                enabled=True, fill_ratio_range=(0.50, 0.50),
+                tactile_global_gain_range=(0.25, 0.25), touch_update_hz=1.5, hand_angle_update_hz=5.0,
+            ),
+        },
+        {
+            "name": "R05_tq0.55x_damp2.5x",
+            "kind": "coat",
+            "label": "0.55×弱力矩+2.5×手指阻尼+硬瓶厚胶+慢总线",
+            "bxy": None,
+            "seed": 105,
+            "dr": DomainRandomizationConfig(
+                enabled=True, fill_ratio_range=(0.50, 0.50),
+                hand_torque_scale_range=(0.55, 0.55), hand_damping_scale_range=(2.5, 2.5),
+                viscosity_range=(1.40, 1.40), wall_stiffness_range=(1.45, 1.45),
+                touch_update_hz=2.0, hand_angle_update_hz=5.0, wrist_force_ripple_n=0.8,
+            ),
+        },
+        {
+            "name": "R06_tac3.0x_hot_slow",
+            "kind": "coat",
+            "label": "3.0×高灵敏触觉过爆+1.6N脉动+慢总线",
+            "bxy": None,
+            "seed": 106,
+            "dr": DomainRandomizationConfig(
+                enabled=True, fill_ratio_range=(0.55, 0.55),
+                tactile_global_gain_range=(3.0, 3.0), touch_update_hz=2.0, hand_angle_update_hz=5.0,
+                wrist_force_ripple_n=1.6,
+            ),
+        },
+        {
+            "name": "R07_stiff_thin_tilt",
+            "kind": "pickup",
+            "label": "Ø59mm细瓶+1.35×强电机+4°相机倾斜+慢总线",
+            "bxy": (0.485, -0.250),
+            "seed": 107,
+            "dr": DomainRandomizationConfig(
+                enabled=True, fill_ratio_range=(0.45, 0.45), pickup_xy_jitter_m=(0.0, 0.0),
+                bottle_radius_scale=0.90, hand_torque_scale_range=(1.35, 1.35),
+                forced_cam_extrinsic_rot_rad=(float(np.deg2rad(-4.0)), float(np.deg2rad(3.5)), 0.0),
+                touch_update_hz=2.0, hand_angle_update_hz=5.0, wrist_force_ripple_n=1.5,
+            ),
+        },
+        {
+            "name": "R08_all_real_combined",
+            "kind": "pickup",
+            "label": "10因子真机工位全叠加(倾斜+脉动+偏置+慢串口+弱触觉+弱力矩高阻尼+杂物)",
+            "bxy": (0.495, -0.242),
+            "seed": 108,
+            "dr": DomainRandomizationConfig(
+                enabled=True, fill_ratio_range=(0.50, 0.50), pickup_xy_jitter_m=(0.0, 0.0),
+                forced_cam_extrinsic_rot_rad=(float(np.deg2rad(4.0)), float(np.deg2rad(-3.5)), 0.02),
+                cam_depth_dropout_prob=0.22, distractor_boxes=clutter,
+                wrist_force_ripple_n=1.8, wrist_force_bias_std_n=1.5,
+                touch_update_hz=2.0, hand_angle_update_hz=5.0,
+                tactile_global_gain_range=(0.40, 0.40), hand_torque_scale_range=(0.70, 0.70),
+                hand_damping_scale_range=(2.2, 2.2), viscosity_range=(1.35, 1.35),
+                wall_stiffness_range=(1.25, 1.25),
+            ),
+        },
+    ]
+
+
+def run_real_hardware_stress_suite(cfg: WorkcellConfig, checkpoint_path: Path, tag: str = "v5_real_ready") -> Dict[str, Any]:
+    """Run all 8 real-hardware mismatch scenarios (FR3 ripple/bias, slow RS-485 bus, 5° tripod tilt, weak torque + high damping)."""
+    suite = build_real_hardware_stress_suite(cfg)
+    results = []
+    n_pass = 0
+    print(f"\n=========================================================================")
+    print(f"  REAL-WORLD HARDWARE-SHIFT STRESS SUITE ({len(suite)} Scenarios) | tag={tag}")
+    print(f"=========================================================================")
+    for sc in suite:
+        kind = sc["kind"]
+        env = MuJoCoFR3RH5DG2Backend(
+            cfg,
+            start_mode=("table_upright" if kind == "pickup" else "in_hand"),
+            dr_cfg=sc["dr"],
+            bottle_pickup_xy=sc["bxy"],
+            enable_camera=True,
+            update_visuals=False,
+            seed=sc["seed"],
+        )
+        pol = (
+            PickAndCoatBottlePolicy(cfg, env.kin, coat_mode="sim2real_neural", checkpoint_path=checkpoint_path)
+            if kind == "pickup"
+            else Sim2RealBottlePolicy(cfg, env.kin, mode="sim2real_neural", checkpoint_path=checkpoint_path)
+        )
+        env.reset()
+        pol.reset()
+        lg = run_episode(env, pol, cfg, max_steps=(700 if kind == "pickup" else 360), verbose=False)
+        met = compute_metrics(lg, cfg)
+        coat = pol.coat_policy if kind == "pickup" else pol
+        g_ok = bool(getattr(pol, "grasp_verified", True)) if kind == "pickup" else True
+        mae_lim = 1.80 if kind == "pickup" else 1.50
+        passed = bool(
+            g_ok
+            and met["mae_mm"] < mae_lim
+            and met["pass_rate_pct"] >= 55.0
+            and met["corner_overshoot_pct"] < 60.0
+            and met["min_nozzle_clear_mm"] >= 1.2
+        )
+        if passed:
+            n_pass += 1
+        rec = {
+            "name": sc["name"],
+            "kind": kind,
+            "label": sc["label"],
+            "passed": passed,
+            "grasp_verified": g_ok,
+            "slow_bus_detected": bool(coat.slow_bus_detected),
+            "wrench_ripple_est_n": round(float(coat.wrench_fz_ripple_n), 2),
+            "mae_mm": round(float(met["mae_mm"]), 3),
+            "pass_rate_pct": round(float(met["pass_rate_pct"]), 1),
+            "corner_overshoot_pct": round(float(met["corner_overshoot_pct"]), 1),
+            "min_nozzle_clear_mm": round(float(met["min_nozzle_clear_mm"]), 2),
+            "end_drool_ul": round(float(met["end_drool_ul"]), 1),
+        }
+        results.append(rec)
+        print(
+            f"  [{'PASS' if passed else 'FAIL'}] {sc['name']:22s} | grasp={str(g_ok):5s} | "
+            f"MAE={rec['mae_mm']:4.2f}mm | pass={rec['pass_rate_pct']:5.1f}% | "
+            f"ov={rec['corner_overshoot_pct']:4.1f}% | clr={rec['min_nozzle_clear_mm']:4.1f}mm | "
+            f"slow={str(rec['slow_bus_detected']):5s} | {sc['label']}",
+            flush=True,
+        )
+        env.stop()
+        del env, pol, lg
+        gc.collect()
+    mean_mae = float(np.mean([r["mae_mm"] for r in results]))
+    mean_pass_rate = float(np.mean([r["pass_rate_pct"] for r in results]))
+    print(f"-------------------------------------------------------------------------")
+    print(f"  TOTAL: {n_pass}/{len(results)} ({100.0*n_pass/len(results):.1f}%) | Mean MAE={mean_mae:.2f} mm | Mean ±20% Pass={mean_pass_rate:.1f}%")
+    print(f"=========================================================================\n", flush=True)
+    return {
+        "tag": tag,
+        "checkpoint": str(checkpoint_path),
+        "n_total": len(results),
+        "n_passed": n_pass,
+        "pass_rate_pct": round(100.0 * n_pass / len(results), 1),
+        "mean_mae_mm": round(mean_mae, 3),
+        "mean_bead_pass_rate_pct": round(mean_pass_rate, 1),
+        "scenarios": results,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run or Visually Inspect 24-Scenario Sim-to-Real Robustness Stress Benchmark")
     parser.add_argument("--checkpoint", type=Path, default=PACKAGE_DIR / "checkpoints/sim2real_tactile_policy.pt")
-    parser.add_argument("--tag", type=str, default="v4_multifactor")
-    parser.add_argument("--out", type=Path, default=RESULTS_DIR / "stress_v4_multifactor.json")
+    parser.add_argument("--tag", type=str, default="v5_real_ready")
+    parser.add_argument("--out", type=Path, default=RESULTS_DIR / "stress_v5_real_ready.json")
+    parser.add_argument("--real-hardware-stress", action="store_true", help="Run 8-scenario real-hardware mismatch stress suite (FR3 ripple, slow RS-485 bus, 5° tripod tilt, weak torque + high damping)")
+    parser.add_argument("--real-out", type=Path, default=RESULTS_DIR / "real_hardware_v5_stress.json")
     parser.add_argument("--compare-json", nargs="+", type=Path, default=None, help="Compare 2..4 JSON files [v1, v2(, v3, v4)] and plot")
     parser.add_argument("--compare-gen-json", nargs="+", type=Path, default=None, help="Optional [gen_v3, gen_v4_a(, gen_v4_b...)] JSONs for panel (b)")
     parser.add_argument("--plot-out", type=Path, default=RESULTS_DIR / "fig_sim2real_robustness_comparison.png")
@@ -1410,6 +1601,13 @@ def main():
             gen_v3 = json.loads(args.compare_gen_json[0].read_text(encoding="utf-8"))
             gen_v4_list = [json.loads(p.read_text(encoding="utf-8")) for p in args.compare_gen_json[1:]]
         render_v1_vs_v2_comparison(v1, v2, args.plot_out, v3=v3, v4=v4, gen_v3=gen_v3, gen_v4_list=gen_v4_list)
+        return
+
+    if args.real_hardware_stress:
+        rh = run_real_hardware_stress_suite(cfg, args.checkpoint, tag=args.tag)
+        args.real_out.parent.mkdir(parents=True, exist_ok=True)
+        args.real_out.write_text(json.dumps(rh, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"[Saved] Real-hardware stress JSON -> {args.real_out}")
         return
 
     if args.random_generalization > 0:

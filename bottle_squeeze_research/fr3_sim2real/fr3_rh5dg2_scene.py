@@ -91,6 +91,12 @@ class DomainRandomizationConfig:
     table_z_mismatch_m: float = 0.0
     distractor_boxes: Tuple[Tuple[float, float, float, float, float], ...] = ()
     bottle_radius_scale: float = 1.0
+    # Real-hardware bus & dynamics shift parameters (all neutral defaults -> 100% bit-exact backwards-compatible!)
+    touch_update_hz: float = 0.0                # 0 = 20 Hz; e.g. 1.5..3.0 Hz models real RS-485 ws_rh5dg2 touch polling!
+    hand_angle_update_hz: float = 0.0           # 0 = 20 Hz; e.g. 5.0 Hz models real RS-485 ws_rh5dg2 angle polling!
+    hand_damping_scale_range: Tuple[float, float] = (1.0, 1.0)  # Models real tendon/lead-screw friction & sluggishness
+    wrist_force_ripple_n: float = 0.0           # Models realistic real-FR3 O_F_ext_hat_K ±1.5..2.5 N motion ripple!
+    wrist_force_bias_std_n: float = 0.0         # Models residual Franka Desk payload tare offset (N)!
 
 
 def _fmt_vec(vals: Sequence[float]) -> str:
@@ -639,6 +645,7 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
         self.base_actuator_forcerange = self.model.actuator_forcerange.copy()
         self.base_actuator_gainprm = self.model.actuator_gainprm.copy()
         self.base_actuator_biasprm = self.model.actuator_biasprm.copy()
+        self.base_dof_damping = self.model.dof_damping.copy()
         self.n_substeps = max(1, int(round(self.control_dt / float(self.model.opt.timestep))))
 
         # Joint & actuator indices
@@ -654,6 +661,7 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
             mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, jn) for jn in self.hand_mapper.joint_names
         ]
         self.hand_qpos_adr = [int(self.model.jnt_qposadr[j]) for j in self.hand_jids]
+        self.hand_dof_adr = [int(self.model.jnt_dofadr[j]) for j in self.hand_jids]
         self.hand_act_ids = [
             mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, an)
             for an in (
@@ -776,6 +784,12 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
         self.bead_idx = 0
         self.last_bead_xy = np.array([-10.0, -10.0])
         self.empty_hand_wrench_tare = np.zeros(6, dtype=np.float64)
+        self.episode_wrist_bias = np.zeros(3, dtype=np.float64)
+        self.episode_wrist_ripple_phase = 0.0
+        self._zoh_touch_last_t = -1e9
+        self._zoh_touch_cache: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
+        self._zoh_hand_last_t = -1e9
+        self._zoh_hand_cache: Optional[np.ndarray] = None
 
         self._calibrate_empty_hand_tare()
         self.reset(fill_ratio=fill_ratio, viscosity_scale=viscosity_scale, wall_stiffness_scale=wall_stiffness_scale)
@@ -863,6 +877,21 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
                 self.model.actuator_forcerange[aid] = self.base_actuator_forcerange[aid] * tq_scale
                 self.model.actuator_gainprm[aid, 0] = self.base_actuator_gainprm[aid, 0] * tq_scale
                 self.model.actuator_biasprm[aid, 1] = self.base_actuator_biasprm[aid, 1] * tq_scale
+            # Optional real-hardware finger damping / sluggishness & FR3 wrist wrench bias/ripple
+            for dadr in self.hand_dof_adr:
+                self.model.dof_damping[dadr] = self.base_dof_damping[dadr]
+            if self.dr.hand_damping_scale_range != (1.0, 1.0):
+                dmp_scale = float(self.rng.uniform(*self.dr.hand_damping_scale_range))
+                for dadr in self.hand_dof_adr:
+                    self.model.dof_damping[dadr] = self.base_dof_damping[dadr] * dmp_scale
+            self.episode_wrist_bias = (
+                self.rng.normal(0.0, self.dr.wrist_force_bias_std_n, size=3)
+                if self.dr.wrist_force_bias_std_n > 0.0
+                else np.zeros(3, dtype=np.float64)
+            )
+            self.episode_wrist_ripple_phase = (
+                float(self.rng.uniform(0.0, 2.0 * np.pi)) if self.dr.wrist_force_ripple_n > 0.0 else 0.0
+            )
             # Perturb assumed third-person camera extrinsics to simulate coarse tripod calibration!
             pos_noise = (
                 np.asarray(self.dr.forced_cam_extrinsic_pos_m, dtype=np.float64)
@@ -895,7 +924,15 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
             self.model.actuator_forcerange[:] = self.base_actuator_forcerange
             self.model.actuator_gainprm[:] = self.base_actuator_gainprm
             self.model.actuator_biasprm[:] = self.base_actuator_biasprm
+            for dadr in self.hand_dof_adr:
+                self.model.dof_damping[dadr] = self.base_dof_damping[dadr]
+            self.episode_wrist_bias = np.zeros(3, dtype=np.float64)
+            self.episode_wrist_ripple_phase = 0.0
             self.tp_calib = get_third_person_calibration(self.cfg)
+        self._zoh_touch_last_t = -1e9
+        self._zoh_touch_cache = None
+        self._zoh_hand_last_t = -1e9
+        self._zoh_hand_cache = None
         self.tp_detector = ThirdPersonBottleDetector(self.cfg, self.tp_calib)
 
         self.fluid_params.wall_stiffness_scale = kw
@@ -1215,7 +1252,36 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
                 ft_5[self.episode_dead_pads[:5]] = 0.0
                 palm_3[self.episode_dead_pads[5:8]] = 0.0
             ee_wrench[:3] += self.rng.normal(0.0, self.dr.wrist_force_noise_std_n, size=3)
+            if self.dr.wrist_force_bias_std_n > 0.0:
+                ee_wrench[:3] += self.episode_wrist_bias
+            if self.dr.wrist_force_ripple_n > 0.0:
+                # Correlated low-frequency FR3 joint-friction estimation ripple proportional to arm motion + drift
+                arm_spd = float(np.linalg.norm(dq_arm))
+                ph = self.episode_wrist_ripple_phase + 2.1 * self.sim_time_s
+                rip = self.dr.wrist_force_ripple_n * (0.45 + 0.55 * min(1.0, arm_spd / 0.35))
+                ee_wrench[0] += rip * float(np.sin(ph))
+                ee_wrench[1] += rip * float(np.cos(0.83 * ph + 0.7))
+                ee_wrench[2] += rip * float(np.sin(1.17 * ph + 1.4))
             q_hand += self.rng.normal(0.0, self.dr.hand_angle_noise_std_rad, size=13)
+            # Optional realistic RS-485 zero-order-hold polling (e.g. touch @ 1.5-3 Hz, angle @ 5 Hz!)
+            if self.dr.touch_update_hz > 0.0:
+                t_per = 1.0 / float(self.dr.touch_update_hz)
+                if self._zoh_touch_cache is None or (self.sim_time_s - self._zoh_touch_last_t) >= (t_per - 1e-6):
+                    self._zoh_touch_cache = (fn_5.copy(), ft_5.copy(), palm_3.copy())
+                    self._zoh_touch_last_t = self.sim_time_s
+                else:
+                    fn_5, ft_5, palm_3 = (
+                        self._zoh_touch_cache[0].copy(),
+                        self._zoh_touch_cache[1].copy(),
+                        self._zoh_touch_cache[2].copy(),
+                    )
+            if self.dr.hand_angle_update_hz > 0.0:
+                h_per = 1.0 / float(self.dr.hand_angle_update_hz)
+                if self._zoh_hand_cache is None or (self.sim_time_s - self._zoh_hand_last_t) >= (h_per - 1e-6):
+                    self._zoh_hand_cache = q_hand.copy()
+                    self._zoh_hand_last_t = self.sim_time_s
+                else:
+                    q_hand = self._zoh_hand_cache.copy()
 
         cam_w: Optional[float] = None
         if self.enable_camera and len(self.cam_delay_queue) > 0:

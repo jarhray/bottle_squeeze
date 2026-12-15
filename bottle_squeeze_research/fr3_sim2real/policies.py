@@ -316,6 +316,7 @@ class Sim2RealBottlePolicy:
         device: str = "cpu",
         enable_weighing: bool = True,
         enable_camera_adapt: bool = True,
+        hover_dry_test_z_m: float = 0.0,
     ):
         self.cfg = cfg
         self.kin = kin or FR3Kinematics(cfg.fr3_urdf)
@@ -324,6 +325,7 @@ class Sim2RealBottlePolicy:
         self.device = device
         self.enable_weighing = enable_weighing
         self.enable_camera_adapt = enable_camera_adapt
+        self.hover_dry_test_z_m = max(0.0, float(hover_dry_test_z_m))
         self.dt = 1.0 / float(cfg.policy_hz)
 
         self.traj = LCornerTrajectory(
@@ -415,6 +417,17 @@ class Sim2RealBottlePolicy:
         self.hint_bottle_radius_m: Optional[float] = None
         self.pickup_table_elev_m = 0.0
         self.pickup_touch_noise_std = 0.0
+        self.pickup_wrist_fz_noise_std = 0.0
+        self.pickup_empty_fz_n: Optional[float] = None
+        self.wrench_fz_ripple_n = 0.0
+        # Automatic RS-485 slow-bus detector (detects real 1-3 Hz touch & 5 Hz angle polling with zero config!)
+        self._prev_obs_touch: Optional[np.ndarray] = None
+        self._prev_obs_q_hand: Optional[np.ndarray] = None
+        self._touch_stale_ticks = 0
+        self._hand_q_stale_ticks = 0
+        self.touch_hold_ticks_ema = 1.0
+        self.hand_q_hold_ticks_ema = 1.0
+        self.slow_bus_detected = False
         self.coat_start_t = 0.0
         self.n_cam_updates = 0
         self.dry_gap_s = 0.0
@@ -452,16 +465,45 @@ class Sim2RealBottlePolicy:
         self.v_cmd_hist: deque[float] = deque([0.0] * self._cam_hist_len, maxlen=self._cam_hist_len)
         self.w_hat_hist: deque[float] = deque([0.0] * self._cam_hist_len, maxlen=self._cam_hist_len)
         self.sqz_hist: deque[float] = deque([0.0] * self._cam_hist_len, maxlen=self._cam_hist_len)
+        self.q_act_hist: deque[float] = deque([0.65] * self._cam_hist_len, maxlen=self._cam_hist_len)
 
         # Anchor start nozzle position from config (on real robot, calibrated in workcell_config.json!)
         self.origin_xyz = np.array(
             [
                 float(self.cfg.path_origin_xy_m[0]),
                 float(self.cfg.path_origin_xy_m[1]),
-                float(self.cfg.plate_top_z_m + self.cfg.nozzle_clearance_m),
+                float(self.cfg.plate_top_z_m + self.cfg.nozzle_clearance_m + self.hover_dry_test_z_m),
             ],
             dtype=np.float64,
         )
+
+    def _update_bus_rate_monitor(self, obs: RobotObservation) -> None:
+        """Auto-detect real RS-485 zero-order-hold sensor stepping (e.g. 1-3 Hz touch, 5 Hz angle)."""
+        t_vec = np.concatenate([obs.touch_normal_n, obs.palm_normal_n])
+        if self._prev_obs_touch is not None:
+            if float(np.max(np.abs(t_vec - self._prev_obs_touch))) > 1e-6:
+                self.touch_hold_ticks_ema = 0.65 * self.touch_hold_ticks_ema + 0.35 * float(max(1, self._touch_stale_ticks))
+                self._touch_stale_ticks = 1
+            else:
+                self._touch_stale_ticks += 1
+        else:
+            self._touch_stale_ticks = 1
+        self._prev_obs_touch = t_vec.copy()
+
+        if self._prev_obs_q_hand is not None:
+            if float(np.max(np.abs(obs.q_hand_rad - self._prev_obs_q_hand))) > 1e-6:
+                self.hand_q_hold_ticks_ema = 0.65 * self.hand_q_hold_ticks_ema + 0.35 * float(max(1, self._hand_q_stale_ticks))
+                self._hand_q_stale_ticks = 1
+            else:
+                self._hand_q_stale_ticks += 1
+        else:
+            self._hand_q_stale_ticks = 1
+        self._prev_obs_q_hand = obs.q_hand_rad.copy()
+
+        eff_t = max(self.touch_hold_ticks_ema, float(self._touch_stale_ticks) if self.step_count >= 6 else 1.0)
+        eff_q = max(self.hand_q_hold_ticks_ema, float(self._hand_q_stale_ticks) if self.step_count >= 5 else 1.0)
+        if eff_t >= 3.2 or eff_q >= 2.2:
+            self.slow_bus_detected = True
 
     @property
     def is_done(self) -> bool:
@@ -728,7 +770,17 @@ class Sim2RealBottlePolicy:
                 else:
                     dp_lo = min(-0.15, 1.35 * dp_kin - 0.10)
                     dp_hi = 0.08
-                dp_lead = float(np.clip(p_eff_cur - p_del, max(-2.6, dp_lo), min(2.6, dp_hi)))
+                dp_raw = p_eff_cur - p_del
+                if self.slow_bus_detected and self.n_cam_updates >= 1:
+                    # Smooth continuous command-driven kinematic lead eliminates 1-2 Hz RS-485 tactile stairsteps,
+                    # while attenuating positive kinematic lead under weak-torque / high-damping motor stall!
+                    q_err_lead = max(0.0, float(np.mean(self.q_hand_last[sqz_idx_] - obs.q_hand_rad[sqz_idx_])))
+                    stall_track = float(np.clip(1.0 - 2.6 * max(0.0, q_err_lead - 0.14), 0.22, 1.0)) if delta_s_tau > 0.0 else 1.0
+                    dp_kin_eff = dp_kin * stall_track
+                    dp_raw = 0.35 * dp_raw + 0.65 * dp_kin_eff
+                    if delta_s_tau > 0.0:
+                        dp_hi = max(0.10, 1.35 * dp_kin_eff + 0.08)
+                dp_lead = float(np.clip(dp_raw, max(-2.6, dp_lo), min(2.6, dp_hi)))
                 lead_q = g_q_eff * dp_lead
                 if lead_q > 0.0:
                     lead_q = min(lead_q, max(0.34, 1.15 * self.q_cam_filt))
@@ -796,6 +848,7 @@ class Sim2RealBottlePolicy:
         self.step_count += 1
         self.phase_t += self.dt
         self.prev_sqz_cmd = self.sqz_cmd
+        self._update_bus_rate_monitor(obs)
 
         if self.baseline_captured:
             self._update_state_estimators(obs)
@@ -887,11 +940,24 @@ class Sim2RealBottlePolicy:
                 self.touch_base_samples.append(obs.touch_normal_n.copy())
                 self.palm_base_samples.append(obs.palm_normal_n.copy())
                 self.q_hand_base_samples.append(obs.q_hand_rad.copy())
-            if t_eff >= self.cfg.weigh_duration_s:
+            weigh_dur_eff = max(
+                float(self.cfg.weigh_duration_s),
+                0.92 if self.slow_bus_detected else 0.0,
+                0.95 if self.pickup_wrist_fz_noise_std > 0.35 else 0.0,
+            )
+            if t_eff >= weigh_dur_eff:
                 if len(self.weigh_fz_samples) > 0:
-                    raw_fz = float(np.mean(self.weigh_fz_samples))
+                    fz_arr_w = np.asarray(self.weigh_fz_samples, dtype=np.float64)
+                    raw_fz = float(np.median(fz_arr_w)) if self.pickup_wrist_fz_noise_std > 0.35 else float(np.mean(fz_arr_w))
                     self.hover_fz_mean = raw_fz
-                    fz_mean = raw_fz - float(self.cfg.hand_empty_mass_tare_n)
+                    hover_rip = 1.4826 * float(np.median(np.abs(fz_arr_w - float(np.median(fz_arr_w))))) if len(fz_arr_w) >= 4 else 0.0
+                    self.wrench_fz_ripple_n = max(self.pickup_wrist_fz_noise_std, hover_rip)
+                    tare_fz = (
+                        float(self.pickup_empty_fz_n)
+                        if (self.already_at_hover and self.pickup_empty_fz_n is not None and abs(self.pickup_empty_fz_n) > 0.35)
+                        else float(self.cfg.hand_empty_mass_tare_n)
+                    )
+                    fz_mean = raw_fz - tare_fz
                     est_mass_kg = max(0.0, -fz_mean / 9.81)
                     if 0.06 <= est_mass_kg <= 0.70:
                         liq_kg = est_mass_kg - self.cfg.bottle_empty_mass_kg
@@ -936,10 +1002,11 @@ class Sim2RealBottlePolicy:
             self.sqz_cmd = float(np.clip(base_idle + self.caliper_offset_s, -0.08, 0.42))
             desc_dur = 0.48
             u = _smoothstep(self.phase_t / desc_dur)
-            # Smoothstep eliminates downward-acceleration inertial wrench spikes; arm gentle 0.65 N plate-kiss
+            # Smoothstep eliminates downward-acceleration inertial wrench spikes; arm ripple-adaptive plate-kiss
             # guard once in the final 35% of descent (u >= 0.65) with 2-tick persistence!
             fz_push_up = float(obs.ee_wrench_ext_n_nm[2]) - self.hover_fz_mean
-            if u >= 0.65 and fz_push_up >= 0.65:
+            fz_desc_th = max(0.65, 4.5 * self.wrench_fz_ripple_n)
+            if u >= 0.65 and fz_push_up >= fz_desc_th:
                 self.descend_kiss_ticks += 1
             else:
                 self.descend_kiss_ticks = 0
@@ -963,9 +1030,10 @@ class Sim2RealBottlePolicy:
                 self.palm_base_3 = obs.palm_normal_n.copy()
                 self.q_hand_base_13 = obs.q_hand_rad.copy()
                 self.baseline_captured = True
-            # Delayed-descent plate-kiss guard: prevents nozzle sealing (clr <= 0) when action delay > 100 ms!
+            # Delayed-descent plate-kiss guard (ripple-adaptive for real FR3 O_F_ext_hat_K!)
             fz_push_up_pp = float(obs.ee_wrench_ext_n_nm[2]) - self.hover_fz_mean
-            if fz_push_up_pp >= 1.25:
+            fz_pp_th = max(1.25, 4.8 * self.wrench_fz_ripple_n)
+            if fz_push_up_pp >= fz_pp_th:
                 self.descend_kiss_ticks += 1
                 if self.descend_kiss_ticks >= 2:
                     self.z_clear_offset_m = min(0.0115, self.z_clear_offset_m + 0.0050)
@@ -976,7 +1044,15 @@ class Sim2RealBottlePolicy:
             target_nozzle[2] += self.z_clear_offset_m
             v_cmd = 0.0
 
-            if self.mode == "open_loop":
+            if self.hover_dry_test_z_m > 0.005:
+                # Safe live hover-dry-test rehearsal: hold bottle gently in air (+40 mm) with ZERO squeezing!
+                self.sqz_cmd = float(np.clip(0.24 + self.caliper_offset_s, 0.10, 0.36))
+                if self.phase_t >= 0.25:
+                    self.sqz_coat_start = float(self.sqz_cmd)
+                    self.prev_v_cmd = self.traj.v_straight
+                    self.phase = "COAT_ACTIVE"
+                    self.phase_t = 0.0
+            elif self.mode == "open_loop":
                 self.sqz_cmd = min(0.68, self.sqz_cmd + 0.90 * self.dt)
                 if self.phase_t >= 0.40:
                     self.phase = "COAT_ACTIVE"
@@ -1026,8 +1102,18 @@ class Sim2RealBottlePolicy:
                         self.pp_ready_t = self.phase_t
                     if self.pp_ready_t is None:
                         ramp_rate = float(np.clip(8.2 / max(6.0, self.est_dp_ds_kpa), 0.28, 0.96))
-                        if (self.est_p_kpa >= 3.50 and self.p_gas_enc >= 2.35) or (self.p_gas_enc >= 3.35 and dq_mid_pp >= 0.085):
-                            ramp_rate *= 0.55
+                        q_err_pp = 0.0
+                        if self.slow_bus_detected:
+                            sqz_i_pp = list(RoleDecoupledHandMapper.SQUEEZE_INDICES)
+                            q_err_pp = float(np.mean(self.q_hand_last[sqz_i_pp] - obs.q_hand_rad[sqz_i_pp]))
+                            if q_err_pp > 0.12:
+                                ramp_rate = min(1.08, ramp_rate * 1.18)
+                        if (
+                            (self.est_p_kpa >= 3.50 and self.p_gas_enc >= 2.35)
+                            or (self.p_gas_enc >= 3.35 and dq_mid_pp >= 0.085)
+                            or (self.slow_bus_detected and self.est_p_kpa < 2.65 and self.p_gas_enc >= 2.55 and q_err_pp < 0.115)
+                        ):
+                            ramp_rate *= 0.35 if self.slow_bus_detected else 0.55
                     else:
                         dt_ready = self.phase_t - self.pp_ready_t
                         if self.est_fill_init >= 0.70:
@@ -1094,7 +1180,8 @@ class Sim2RealBottlePolicy:
             target_w = float(self.cfg.target_bead_width_mm)
 
             fz_push_up = float(obs.ee_wrench_ext_n_nm[2]) - self.hover_fz_mean
-            if fz_push_up >= 1.55:
+            fz_coat_th = max(1.55, 5.0 * self.wrench_fz_ripple_n)
+            if fz_push_up >= fz_coat_th:
                 self.descend_kiss_ticks += 1
                 if self.descend_kiss_ticks >= 2:
                     self.z_clear_offset_m = min(0.0115, self.z_clear_offset_m + 0.0020)
@@ -1103,6 +1190,7 @@ class Sim2RealBottlePolicy:
                 self.descend_kiss_ticks = 0
                 if (
                     self.enable_camera_adapt
+                    and self.hover_dry_test_z_m <= 0.005
                     and self.est_fill > 0.18
                     and self.phase_t >= (self.cam_delay_ticks + 3) * self.dt
                     and (self.sqz_cmd - self.caliper_offset_s) >= 0.48
@@ -1113,7 +1201,10 @@ class Sim2RealBottlePolicy:
                     # Closed-loop anti-occlusion unsealing: micro-lift if pressurized weighed bottle produces zero bead!
                     self.z_clear_offset_m = min(0.0095, self.z_clear_offset_m + 0.0020)
 
-            if self.mode == "open_loop":
+            if self.hover_dry_test_z_m > 0.005:
+                self.sqz_cmd = float(np.clip(0.24 + self.caliper_offset_s, 0.10, 0.36))
+                v_cmd = ps.v_nom
+            elif self.mode == "open_loop":
                 self.sqz_cmd = 0.66
             elif self.mode == "reactive_tactile":
                 q_des = target_flow_for_width(target_w, ps.v_nom)
@@ -1122,6 +1213,9 @@ class Sim2RealBottlePolicy:
                 self.sqz_cmd = float(np.clip(self.sqz_cmd + 0.032 * (f_des - f_sqz_cur) * self.dt, 0.02, 1.02))
             else:
                 tau_lead = (0.22 + 0.26 * (1.0 - self.est_fill)) if not self.enable_camera_adapt else (0.21 + 0.24 * (1.0 - self.est_fill))
+                if self.slow_bus_detected and self.s_arc < 0.082:
+                    # Release early entering 90-deg corner under 5 Hz RS-485 bus, but NEVER pre-squeeze early inside corner exit!
+                    tau_lead += 0.10
                 ps_ahead = self.traj.sample_by_arc(self.s_arc + ps.v_nom * tau_lead)
                 s_cutoff = 0.0065 + 0.0055 * (1.0 - self.est_fill)
 
@@ -1169,6 +1263,16 @@ class Sim2RealBottlePolicy:
                         kp_q, ki_q = (2.55, 0.76) if self.est_fill_init <= 0.25 else ((2.45, 0.72) if self.est_fill_init <= 0.28 else (2.25, 0.68))
                     else:
                         kp_q, ki_q = 1.75, 0.56
+                    if self.slow_bus_detected and self.q_smith_active and err_q > 0.02:
+                        # Extra integral/proportional recovery for 0.55x weak + 2.5x damped real hands!
+                        sqz_i_ct = list(RoleDecoupledHandMapper.SQUEEZE_INDICES)
+                        q_err_ct = max(0.0, float(np.mean(self.q_hand_last[sqz_i_ct] - obs.q_hand_rad[sqz_i_ct])))
+                        if q_err_ct > 0.16:
+                            kp_q *= 1.45
+                            ki_q *= 1.55
+                        else:
+                            kp_q *= 1.24
+                            ki_q *= 1.32
                     s_dot = (kp_q * err_q + ki_q * self.integral_err) / k_qs
                     if self.enable_camera_adapt and self.q_smith_active and self.s_arc >= 0.102 and err_q > 0.0 and (self.est_fill < 0.68 or self.est_fill < 0.76):
                         s_dot += 0.12 * min(self.est_flow_ml_s, q_des_ahead)
@@ -1323,6 +1427,8 @@ class Sim2RealBottlePolicy:
         self.v_cmd_hist.append(v_cmd)
         self.w_hat_hist.append(w_hat_now)
         self.sqz_hist.append(float(self.sqz_cmd - self.caliper_offset_s))
+        sqz_i_h = list(RoleDecoupledHandMapper.SQUEEZE_INDICES)
+        self.q_act_hist.append(float(np.mean(obs.q_hand_rad[sqz_i_h])) - 0.275 * self.caliper_offset_s)
 
         q_arm_tgt, T_flange = self._solve_safe_arm_ik(target_nozzle, obs.q_arm)
         q_hand_tgt = self.hand_mapper.map_to_joint_rad(hold_level=hold_level, squeeze_level=self.sqz_cmd)
@@ -1401,12 +1507,14 @@ class PickAndCoatBottlePolicy:
         enable_weighing: bool = True,
         enable_camera_adapt: bool = True,
         return_bottle_after_coat: bool = False,
+        hover_dry_test_z_m: float = 0.0,
     ):
         self.cfg = cfg
         self.kin = kin or FR3Kinematics(cfg.fr3_urdf)
         self.hand_mapper = RoleDecoupledHandMapper(cfg.side)
         self.dt = 1.0 / float(cfg.policy_hz)
         self.return_bottle_after_coat = return_bottle_after_coat
+        self.hover_dry_test_z_m = max(0.0, float(hover_dry_test_z_m))
         self.mode = f"pick_and_{coat_mode}"
 
         self.coat_policy = Sim2RealBottlePolicy(
@@ -1417,6 +1525,7 @@ class PickAndCoatBottlePolicy:
             device=device,
             enable_weighing=enable_weighing,
             enable_camera_adapt=enable_camera_adapt,
+            hover_dry_test_z_m=self.hover_dry_test_z_m,
         )
 
         # Precompute fixed flange <-> hand_flange and bottle midpoint <-> hand_flange geometry
@@ -1465,10 +1574,17 @@ class PickAndCoatBottlePolicy:
         self.open_wrist_fz_zero = 0.0
         self.open_palm_noise_std = 0.08
         self.open_touch_noise_std = 0.12
+        self.open_wrist_fxy_noise_std = 0.10
+        self.open_wrist_fz_noise_std = 0.10
         self.free_air_palm_samples: list[float] = []
         self.free_air_touch_samples: list[np.ndarray] = []
         self.free_air_fxy_samples: list[np.ndarray] = []
         self.free_air_fz_samples: list[float] = []
+        self.free_air_fxy_move_samples: list[np.ndarray] = []
+        self.free_air_fz_move_samples: list[float] = []
+        self._pick_prev_touch: Optional[np.ndarray] = None
+        self._pick_touch_stale = 0
+        self._pick_touch_hold_ema = 1.0
         self.approach_hit_ticks = 0
 
         self.q_arm_last = np.asarray(self.cfg.fr3_scan_rad, dtype=np.float64).copy()
@@ -1790,6 +1906,9 @@ class PickAndCoatBottlePolicy:
             self.free_air_palm_samples.append(float(np.sum(obs.palm_normal_n)))
             self.free_air_touch_samples.append(obs.touch_normal_n.copy())
             self.free_air_fxy_samples.append(obs.ee_wrench_ext_n_nm[:2].copy())
+            if float(np.linalg.norm(obs.dq_arm)) < 0.15:
+                self.free_air_fz_samples.append(float(obs.ee_wrench_ext_n_nm[2]))
+                self.open_wrist_fz_zero = float(np.median(self.free_air_fz_samples))
             self.open_palm_zero = float(np.median(self.free_air_palm_samples))
             self.open_touch_zero = np.median(np.stack(self.free_air_touch_samples, axis=0), axis=0)
             self.open_wrist_fxy_zero = np.median(np.stack(self.free_air_fxy_samples, axis=0), axis=0)
@@ -1849,14 +1968,31 @@ class PickAndCoatBottlePolicy:
             q_arm_tgt = self._clamp_safe_arm_target(q_des, obs.q_arm, max_step_rad=0.09)
             T_flange_tgt = self.kin.fk_flange(q_arm_tgt)
             q_hand_tgt = self.hand_mapper.open_pose_rad(1.0)
-            # Accumulate clean open-air tactile samples across MOVE_PREGRASP for exact median+MAD sensor tare!
+            # Accumulate clean open-air tactile & steady-settle FR3 wrist-ripple samples across MOVE_PREGRASP!
             if self.phase_t < (dur_hi + dur_dn - 0.05):
                 self.free_air_palm_samples.append(float(np.sum(obs.palm_normal_n)))
                 self.free_air_touch_samples.append(obs.touch_normal_n.copy())
+                t_pk = np.concatenate([obs.touch_normal_n, obs.palm_normal_n])
+                if self._pick_prev_touch is not None:
+                    if float(np.max(np.abs(t_pk - self._pick_prev_touch))) > 1e-6:
+                        self._pick_touch_hold_ema = 0.65 * self._pick_touch_hold_ema + 0.35 * float(max(1, self._pick_touch_stale))
+                        self._pick_touch_stale = 1
+                    else:
+                        self._pick_touch_stale += 1
+                else:
+                    self._pick_touch_stale = 1
+                self._pick_prev_touch = t_pk.copy()
+            is_rot_pre = abs(self.pick_yaw_rad - float(self.cfg.hand_approach_yaw_rad)) > 0.25
+            rip_start_t = (dur_hi + dur_dn + 0.15) if is_rot_pre else (dur_hi + 0.40)
+            if self.phase_t >= rip_start_t:
+                # Measure genuine FR3 wrist ripple after arm/wrist slew settles; MAD+p90 rejects single end-stop ticks!
+                self.free_air_fxy_move_samples.append(obs.ee_wrench_ext_n_nm[:2].copy())
+                self.free_air_fz_move_samples.append(float(obs.ee_wrench_ext_n_nm[2]))
             if self.phase_t >= (dur_hi + dur_dn - 0.35):
-                # Capture steady free-air wrist XYZ zero right before entering guarded approach!
+                # Capture steady free-air wrist XY zero right before guarded approach; only sample Z when near-stationary!
                 self.free_air_fxy_samples.append(obs.ee_wrench_ext_n_nm[:2].copy())
-                self.free_air_fz_samples.append(float(obs.ee_wrench_ext_n_nm[2]))
+                if float(np.linalg.norm(obs.dq_arm)) < 0.15:
+                    self.free_air_fz_samples.append(float(obs.ee_wrench_ext_n_nm[2]))
             extra_wait = 1.55 if abs(self.pick_yaw_rad - float(self.cfg.hand_approach_yaw_rad)) > 0.25 else 0.80
             if self.phase_t >= (dur_hi + dur_dn) and (
                 float(np.max(np.abs(obs.q_arm - self.q_move_goal))) < 0.06 or self.phase_t >= (dur_hi + dur_dn + extra_wait)
@@ -1873,6 +2009,19 @@ class PickAndCoatBottlePolicy:
                     self.open_wrist_fxy_zero = np.median(np.stack(self.free_air_fxy_samples[-8:], axis=0), axis=0)
                 if len(self.free_air_fz_samples) >= 2:
                     self.open_wrist_fz_zero = float(np.median(self.free_air_fz_samples[-8:]))
+                if len(self.free_air_fxy_move_samples) >= 6:
+                    fxy_m = np.stack(self.free_air_fxy_move_samples, axis=0)
+                    fxy_med = np.median(fxy_m, axis=0)
+                    fxy_dev = np.linalg.norm(fxy_m - fxy_med[None, :], axis=1)
+                    self.open_wrist_fxy_noise_std = max(0.10, max(1.4826 * float(np.median(fxy_dev)), 0.72 * float(np.percentile(fxy_dev, 90))))
+                if len(self.free_air_fz_move_samples) >= 6:
+                    fz_m = np.asarray(self.free_air_fz_move_samples, dtype=np.float64)
+                    fz_med = float(np.median(fz_m))
+                    fz_dev = np.abs(fz_m - fz_med)
+                    self.open_wrist_fz_noise_std = max(0.10, max(1.4826 * float(np.median(fz_dev)), 0.72 * float(np.percentile(fz_dev, 90))))
+                    if self.open_wrist_fz_noise_std > 0.35:
+                        # Average a full ripple cycle (~0.85 s) instead of 0.40 s half-wave so empty-hand Fz tare is unbiased!
+                        self.open_wrist_fz_zero = float(np.mean(fz_m))
                 self.approach_s = 1.12
                 self.lateral_trim_m = 0.0
                 self.approach_contact_locked = False
@@ -1884,13 +2033,21 @@ class PickAndCoatBottlePolicy:
         # PHASE 3: Extended Tactile + FR3-Wrench Guarded Funnel Approach (+-30 mm!)
         # ------------------------------------------------------------------
         elif self.phase == "APPROACH_BOTTLE":
-            # Two-speed guarded slide along C-cavity bisector: crisp 0.105 m/s far, gentle 0.072 m/s kiss zone!
-            approach_speed = 0.105 if self.approach_s > 0.45 else 0.072
+            # Two-speed guarded slide along C-cavity bisector: crisp 0.105 m/s far, gentle kiss zone
+            slow_touch_pick = self._pick_touch_hold_ema >= 3.2
+            kiss_speed = 0.056 if (slow_touch_pick and self.approach_s <= 0.30) else 0.072
+            approach_speed = 0.105 if self.approach_s > 0.45 else kiss_speed
             ds_tick = (approach_speed / self.approach_dist_m) * self.dt
             palm_net = max(0.0, float(np.sum(obs.palm_normal_n)) - self.open_palm_zero)
             finger_delta = np.maximum(0.0, obs.touch_normal_n - self.open_touch_zero)
             finger_net = float(np.sum(finger_delta))
             wrist_fxy_net = float(np.linalg.norm(obs.ee_wrench_ext_n_nm[:2] - self.open_wrist_fxy_zero))
+            if slow_touch_pick:
+                w_soft_th = max(1.10, 2.45 * self.open_wrist_fxy_noise_std)
+                w_strong_th = max(2.60, 3.60 * self.open_wrist_fxy_noise_std)
+            else:
+                w_soft_th = max(1.10, 2.2 * self.open_wrist_fxy_noise_std)
+                w_strong_th = max(2.60, 3.4 * self.open_wrist_fxy_noise_std)
 
             p_soft_th = max(0.45, 3.6 * self.open_palm_noise_std)
             p_strong_th = max(1.65, 6.0 * self.open_palm_noise_std)
@@ -1916,22 +2073,32 @@ class PickAndCoatBottlePolicy:
                     ds_tick *= 0.60
 
             # Triple-redundant noise-adaptive contact lock: never false-lock far out on unilateral outer-fingertip graze!
-            min_app_s = -0.07 if self.detected_radius_m < 0.0312 else -0.26
+            # Under heavy real-FR3 wrench ripple (> 0.80 N), cap over-push to -0.06 (~6 mm) so bottle is never tipped!
+            if self.detected_radius_m < 0.0312:
+                min_app_s = -0.07
+            elif self.open_wrist_fxy_noise_std > 0.80:
+                min_app_s = -0.06
+            else:
+                min_app_s = -0.26
             if not self.approach_contact_locked:
                 p_close_th = max(0.26, 2.6 * self.open_palm_noise_std) if self.approach_s <= 0.04 else p_soft_th
                 allow_non_palm_lock = (not unilateral_graze and self.approach_s <= 0.18) or (self.approach_s <= 0.04)
+                # Under high FR3 wrench ripple (> 0.45 N), never let pure mid-air XY ripple lock prematurely before s <= 0.04!
+                allow_wrist_lock = allow_non_palm_lock and (self.open_wrist_fxy_noise_std <= 0.45 or self.approach_s <= 0.04)
                 strong_hit = bool(
                     self.approach_s <= 0.42
                     and (
                         palm_net >= p_strong_th
-                        or (allow_non_palm_lock and (finger_net >= f_strong_th or wrist_fxy_net >= 2.6))
+                        or (allow_non_palm_lock and finger_net >= f_strong_th)
+                        or (allow_wrist_lock and wrist_fxy_net >= w_strong_th)
                     )
                 )
                 soft_hit = bool(
                     self.approach_s <= 0.42
                     and (
                         (self.approach_s <= 0.30 and palm_net >= p_close_th)
-                        or (allow_non_palm_lock and (finger_net >= f_soft_th or wrist_fxy_net >= 1.10))
+                        or (allow_non_palm_lock and finger_net >= f_soft_th)
+                        or (allow_wrist_lock and wrist_fxy_net >= w_soft_th)
                     )
                 )
                 if soft_hit:
@@ -2090,8 +2257,11 @@ class PickAndCoatBottlePolicy:
                     np.sum(np.maximum(0.0, obs.touch_normal_n - self.open_touch_zero))
                     + max(0.0, float(np.sum(obs.palm_normal_n)) - self.open_palm_zero)
                 )
-                # Bias-subtracted lift verification against free-air wrist zero OR net tactile contact!
-                lifted_ok = bool(f_net_lift >= 2.8 or weight_from_air >= 1.05)
+                # Bias-subtracted lift verification against free-air wrist zero OR net tactile OR encoder stall!
+                h_idx_l = list(RoleDecoupledHandMapper.HOLD_INDICES)
+                q_hold_err_l = float(np.mean(self.q_hand_last[h_idx_l] - obs.q_hand_rad[h_idx_l]))
+                w_lift_th = max(1.05, 1.9 * self.open_wrist_fz_noise_std)
+                lifted_ok = bool(f_net_lift >= 2.8 or weight_from_air >= w_lift_th or q_hold_err_l >= 0.085)
                 self.grasp_verified = lifted_ok
                 if not lifted_ok and self.retry_count < self.max_retries:
                     self.retry_count += 1
@@ -2212,6 +2382,12 @@ class PickAndCoatBottlePolicy:
                 self.coat_policy.hint_bottle_radius_m = float(self.detected_radius_m)
                 self.coat_policy.pickup_table_elev_m = max(0.0, float(self.detected_base_z - self.cfg.pickup_table_z_m))
                 self.coat_policy.pickup_touch_noise_std = float(self.open_touch_noise_std)
+                self.coat_policy.pickup_wrist_fz_noise_std = float(self.open_wrist_fz_noise_std)
+                self.coat_policy.pickup_empty_fz_n = float(self.open_wrist_fz_zero)
+                self.coat_policy.wrench_fz_ripple_n = float(self.open_wrist_fz_noise_std)
+                if self._pick_touch_hold_ema >= 3.2:
+                    self.coat_policy.slow_bus_detected = True
+                    self.coat_policy.touch_hold_ticks_ema = float(self._pick_touch_hold_ema)
                 # Small +2.5..3.2 mm post-pickup safety margin absorbs ±3 mm seating variation without plate scrape!
                 self.coat_policy.z_clear_offset_m = 0.0032 if self.pick_hold_level >= 1.22 else 0.0025
                 self.coat_policy.q_arm_last = self.q_arm_last.copy()
@@ -2295,7 +2471,8 @@ class PickAndCoatBottlePolicy:
                 desc_speed = 0.14  # m/s gentle guarded descent
                 self.return_place_z = max(z_floor_lim, self.return_place_z - desc_speed * self.dt)
                 fz_unload = float(obs.ee_wrench_ext_n_nm[2]) - self.return_place_fz_air
-                if (self.return_place_z <= self.detected_base_z + 0.138 and fz_unload >= 0.85) or self.return_place_z <= z_floor_lim + 1e-4:
+                fz_place_th = max(0.85, 2.5 * self.open_wrist_fz_noise_std) if self.open_wrist_fz_noise_std > 0.50 else 0.85
+                if (self.return_place_z <= self.detected_base_z + 0.138 and fz_unload >= fz_place_th) or self.return_place_z <= z_floor_lim + 1e-4:
                     self.return_place_touched = True
                     self.return_place_touch_t = self.phase_t
                 hold_lvl, sqz_lvl = self.pick_hold_level, 0.26

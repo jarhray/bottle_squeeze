@@ -41,6 +41,20 @@ from .robot_interface import RH5DG2JointMapper
 from .third_person_perception import render_detection_overlay
 
 
+STEP_CONFIRM_PHASES = frozenset(
+    {
+        "MOVE_PREGRASP",
+        "APPROACH_BOTTLE",
+        "LIFT_UPRIGHT",
+        "FLIP_180",
+        "TRANSPORT_TO_PLATE",
+        "DESCEND_ALIGN",
+        "COAT_ACTIVE",
+        "RETURN_PLACE",
+    }
+)
+
+
 def run_episode(
     backend,
     policy: Sim2RealBottlePolicy | PickAndCoatBottlePolicy,
@@ -50,12 +64,15 @@ def run_episode(
     realtime: bool = False,
     viewer=None,
     verbose: bool = True,
+    step_confirm: bool = False,
 ) -> Dict[str, np.ndarray]:
     """Execute one complete episode (either full autonomous pick-flip-weigh-coat-return or in-hand coat)."""
     dt = 1.0 / float(cfg.policy_hz)
     mapper = RH5DG2JointMapper(cfg.side)
     policy.reset(init_fill_prior=init_fill_prior)
     obs = backend.get_observation()
+    confirmed_phases: set[str] = set()
+    prev_phase: str = ""
 
     logs: Dict[str, List] = {
         "t": [],
@@ -110,6 +127,40 @@ def run_episode(
 
             t0 = time.perf_counter()
             act = policy.act(obs)
+            if (
+                step_confirm
+                and act.phase != prev_phase
+                and act.phase in STEP_CONFIRM_PHASES
+                and act.phase not in confirmed_phases
+            ):
+                if verbose:
+                    print()
+                info_parts = [f"Next phase: {act.phase}"]
+                if isinstance(policy, PickAndCoatBottlePolicy) and act.phase in ("MOVE_PREGRASP", "APPROACH_BOTTLE"):
+                    info_parts.append(
+                        f"det_XY=({policy.detected_xy[0]*1000:.1f}, {policy.detected_xy[1]*1000:.1f})mm "
+                        f"table_Z={policy.detected_base_z*1000:.1f}mm yaw={math.degrees(policy.pick_yaw_rad):+.1f}deg"
+                    )
+                if act.phase in ("DESCEND_ALIGN", "COAT_ACTIVE"):
+                    cp = policy.coat_policy if isinstance(policy, PickAndCoatBottlePolicy) else policy
+                    info_parts.append(
+                        f"weighed_fill={cp.est_fill_init*100:.0f}% ripple={cp.wrench_fz_ripple_n:.2f}N "
+                        f"slow_bus={cp.slow_bus_detected} z_off={cp.z_clear_offset_m*1000:+.1f}mm"
+                    )
+                    if cp.hover_dry_test_z_m > 0.005:
+                        info_parts.append(f"HOVER_DRY_TEST=+{cp.hover_dry_test_z_m*1000:.0f}mm(NO_SQUEEZE)")
+                print(f"[Step-Confirm] {' | '.join(info_parts)}", flush=True)
+                try:
+                    ans = input("  Press [Enter] to continue, or type 'q' + [Enter] for safe stop (hand keeps grip): ").strip().lower()
+                except EOFError:
+                    ans = "q"
+                if ans in ("q", "quit", "stop", "n", "no"):
+                    print("[Step-Confirm] Operator requested safe stop.", flush=True)
+                    break
+                confirmed_phases.add(act.phase)
+                t0 = time.perf_counter()
+            prev_phase = act.phase
+
             raw_cmd, _ = mapper.rad_to_raw(act.q_hand_target_rad, skip_mask=act.hand_skip_mask, clamp=True)
             backend.send_action(act)
             obs = backend.get_observation()
@@ -212,7 +263,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("--checkpoint", type=str, default=None, help="Path to trained .pt policy checkpoint")
     parser.add_argument("--no-camera", action="store_true", help="Disable delayed overhead camera adaptation (tactile + weighing only)")
+    parser.add_argument("--no-third-person-camera", action="store_true", help="Disable RealSense third-person RGB-D subscription (use with --start-mode in_hand)")
     parser.add_argument("--no-weighing", action="store_true", help="Skip hover weighing phase and use --init-fill prior")
+    parser.add_argument("--hover-dry-test", action="store_true", help="Safe first-run air rehearsal: hover +40 mm above coating plate with ZERO bottle squeezing")
+    parser.add_argument("--step-confirm", action="store_true", help="Interactive safety gate: pause for Enter before each major physical motion phase")
     parser.add_argument("--init-fill", type=float, default=0.50, help="Prior fill ratio if --no-weighing is set")
     parser.add_argument("--max-steps", type=int, default=None, help="Override max control ticks @ 20 Hz")
     parser.add_argument("--save-detect-overlay", type=Path, default=None, help="Save third-person RGB-D bottle detection verification PNG")
@@ -301,13 +355,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             if not args.fr3_ip:
                 parser.error("--mode live requires --fr3-ip <FR3_FCI_IP>")
+            enable_tp_cam = (not args.no_third_person_camera) and (args.start_mode == "table_upright" or not args.no_camera)
             backend = RealFR3RH5DG2Backend(
                 cfg=cfg,
                 fr3_ip=args.fr3_ip,
                 fr3_control_mode=args.fr3_control_mode,
                 start_mode=args.start_mode,
                 camera_width_topic=None if args.no_camera else args.camera_width_topic,
-                enable_third_person_camera=(args.start_mode == "table_upright" or not args.no_camera),
+                enable_third_person_camera=enable_tp_cam,
                 save_detect_overlay=args.save_detect_overlay,
                 auto_approach=args.auto_approach,
             )
@@ -322,6 +377,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             backend.move_to_start_pose_safely()
             kin = backend.kin
 
+        hover_z = 0.040 if args.hover_dry_test else 0.0
         if args.start_mode == "table_upright":
             policy = PickAndCoatBottlePolicy(
                 cfg=cfg,
@@ -332,6 +388,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 enable_weighing=not args.no_weighing,
                 enable_camera_adapt=not args.no_camera,
                 return_bottle_after_coat=args.return_bottle,
+                hover_dry_test_z_m=hover_z,
             )
         else:
             policy = Sim2RealBottlePolicy(
@@ -342,11 +399,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                 device="cpu",
                 enable_weighing=not args.no_weighing,
                 enable_camera_adapt=not args.no_camera,
+                hover_dry_test_z_m=hover_z,
             )
 
+        if args.hover_dry_test:
+            print(
+                "[Hover-Dry-Test] SAFE AIR REHEARSAL ENABLED: nozzle hovers +40 mm above plate, ZERO bottle squeezing!",
+                flush=True,
+            )
         print(
             f"[Deploy] mode={args.mode} | start_mode={args.start_mode} | policy={policy.mode} | rate={cfg.policy_hz:.0f} Hz | "
-            f"camera_adapt={not args.no_camera} | weighing={not args.no_weighing} | return_bottle={args.return_bottle}",
+            f"camera_adapt={not args.no_camera} | weighing={not args.no_weighing} | return_bottle={args.return_bottle} | "
+            f"hover_dry_test={args.hover_dry_test} | step_confirm={args.step_confirm}",
             flush=True,
         )
 
@@ -367,6 +431,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     realtime=True,
                     viewer=viewer,
                     verbose=True,
+                    step_confirm=args.step_confirm,
                 )
                 # Hold final view briefly so user can inspect finished bead
                 t_end = time.perf_counter() + 2.5
@@ -382,6 +447,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 init_fill_prior=args.init_fill,
                 realtime=(args.mode == "live"),
                 verbose=True,
+                step_confirm=args.step_confirm,
             )
 
         # Print episode summary
@@ -402,11 +468,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 + (logs["true_pending_drool_ml"][-1] if len(logs["true_pending_drool_ml"]) else 0.0) * 1000.0
             )
             coat_tilt_deg = float(np.nanmax(logs["true_rel_tilt_deg"][act_mask]))
-            print(
-                f"[Summary] MAE={mae:.2f} mm | ±20% Pass={pass_r:.1f}% | "
-                f"End Drool={drool_ul:.1f} uL | Coat Max Rel Tilt={coat_tilt_deg:.1f} deg | "
-                f"Weighing Init Fill={policy.est_fill_init*100:.1f}%"
-            )
+            if args.hover_dry_test:
+                min_clr_mm = float(np.nanmin(logs["true_nozzle_pos_m"][act_mask, 2] - cfg.plate_top_z_m) * 1000.0)
+                print(
+                    f"[Hover-Dry-Test Summary] Air rehearsal complete! Min Nozzle Clearance={min_clr_mm:.1f} mm | "
+                    f"Max Dispensed Width={float(np.nanmax(w)):.2f} mm | End Drool={drool_ul:.1f} uL | "
+                    f"Coat Max Rel Tilt={coat_tilt_deg:.1f} deg | Weighing Init Fill={policy.est_fill_init*100:.1f}%"
+                )
+            else:
+                print(
+                    f"[Summary] MAE={mae:.2f} mm | ±20% Pass={pass_r:.1f}% | "
+                    f"End Drool={drool_ul:.1f} uL | Coat Max Rel Tilt={coat_tilt_deg:.1f} deg | "
+                    f"Weighing Init Fill={policy.est_fill_init*100:.1f}%"
+                )
         if isinstance(backend, DryRunHardwareBackend):
             print(
                 f"[Dry-Run Contract Check] ticks={backend.step_count} | franky.Affine verified={backend.affines_verified} | "

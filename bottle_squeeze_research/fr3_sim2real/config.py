@@ -212,6 +212,13 @@ class WorkcellConfig:
     hand_namespace: str = "/inspire/right"
     hand_use_skip_mask_for_hold: bool = False
     hand_empty_mass_tare_n: float = 0.0  # Extra tare offset for real FR3 payload residual (N)
+    # libfranka O_F_ext_hat_K is positive for force exerted BY robot ON environment (+m*g holding bottle,
+    # -F_push hitting table). Multiplying by -1.0 aligns real FR3 with our canonical environment-on-robot
+    # convention (downward bottle weight = -m*g, upward table contact = +F_push, matching MuJoCo!).
+    fr3_wrench_sign: float = -1.0
+    # Safe real RH5DG2 startup register defaults (ws_rh5dg2 registers.hpp: mode=0 pos+force-guard, speed<=2500, force<=1000)
+    hand_init_speed_raw: int = 1000
+    hand_init_force_raw: int = 800
 
     # Checkpoint path for trained sim-to-real tactile-proprioceptive estimator / residual policy
     policy_checkpoint: str = str(PACKAGE_DIR / "checkpoints/sim2real_tactile_policy.pt")

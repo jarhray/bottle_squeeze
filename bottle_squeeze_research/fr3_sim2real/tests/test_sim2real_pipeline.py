@@ -453,6 +453,92 @@ class TestFR3RH5DG2Sim2Real(unittest.TestCase):
         self.assertLess(met11["mae_mm"], 1.5, f"0.65x weak hand P11 MAE too high: {met11}")
         self.assertGreater(met11["pass_rate_pct"], 65.0, f"0.65x weak hand P11 pass rate too low: {met11}")
 
+    def test_11_v4_unseen_multifactor_non_watery_generalization(self):
+        """v4 30-ch Tare-Referenced policy passes unseen 10-factor concurrent non-watery pickup & coating with 0 clamps."""
+        from bottle_squeeze_research.fr3_sim2real.policies import FEATURE_DIM, RoleDecoupledHandMapper
+
+        # (a) 30-channel architecture & strict zero-clamping hardware contract across extended [1.04..1.55] high-squeeze range
+        self.assertEqual(FEATURE_DIM, 30)
+        rm = RoleDecoupledHandMapper("right")
+        for h in (0.0, 0.98, 1.35, 1.60):
+            for s in (-0.55, 0.0, 1.04, 1.35, 1.55):
+                q_rad = rm.map_to_joint_rad(h, s)
+                _, clamped = rm.mapper.rad_to_raw(q_rad, clamp=False)
+                self.assertFalse(bool(np.any(clamped)), f"RH5DG2 register limit clamped at (h={h}, s={s})!")
+
+        # (b) Unseen 10-factor concurrent pickup-flip-weigh-coat (Ø60mm thin + clutter + 0.59x low tactile + stiff wall + table shift)
+        bxy_p = (0.476, -0.258)
+        dr_p = DomainRandomizationConfig(
+            enabled=True,
+            yield_pressure_range_pa=(1510.0, 1510.0),
+            flow_coeff_scale_range=(0.96, 0.96),
+            wiping_force_range_n=(1.25, 1.25),
+            tactile_global_gain_range=(0.59, 0.59),
+            tactile_gain_range=(0.90, 1.10),
+            tactile_bias_std_n=0.40,
+            tactile_noise_std_n=0.25,
+            tactile_dead_pad_prob=0.25,
+            bottle_friction_scale_range=(0.62, 0.62),
+            hand_torque_scale_range=(0.92, 0.92),
+            table_z_mismatch_m=0.008,
+            bottle_radius_scale=0.91,
+            camera_delay_range_s=(0.35, 0.35),
+            action_delay_steps_max=1,
+            cam_depth_noise_std_m=0.004,
+            cam_depth_dropout_prob=0.28,
+            cam_depth_flying_pixel_prob=0.015,
+            forced_cam_extrinsic_pos_m=(0.008, -0.007, 0.003),
+            distractor_boxes=((0.402, -0.325, 0.032, 0.032, 0.036), (0.578, -0.335, 0.036, 0.026, 0.034)),
+        )
+        env_p = MuJoCoFR3RH5DG2Backend(
+            cfg=self.cfg, fill_ratio=0.76, viscosity_scale=1.02, wall_stiffness_scale=1.59,
+            dr_cfg=dr_p, enable_camera=True, update_visuals=False, start_mode="table_upright",
+            bottle_pickup_xy=bxy_p, seed=5102,
+        )
+        env_p.reset(fill_ratio=0.76, viscosity_scale=1.02, wall_stiffness_scale=1.59, start_mode="table_upright", bottle_pickup_xy=bxy_p, bottle_yaw_rad=-0.85)
+        pol_p = PickAndCoatBottlePolicy(cfg=self.cfg, kin=env_p.kin, coat_mode="sim2real_neural", checkpoint_path=self.cfg.policy_checkpoint)
+        self.assertEqual(pol_p.coat_policy.net_in_channels, 30, "Expected 30-channel v4 TactileProprioFlowNet checkpoint!")
+        met_p = compute_metrics(run_episode(env_p, pol_p, self.cfg, max_steps=600, verbose=False), self.cfg)
+        env_p.stop()
+        self.assertTrue(pol_p.grasp_verified, "Unseen 10-factor thin-bottle cluttered pickup failed grasp!")
+        self.assertGreater(met_p["min_nozzle_clear_mm"], 1.0, f"Unseen thin-bottle nozzle scraped plate: {met_p}")
+        self.assertLess(met_p["mae_mm"], 1.8, f"Unseen 10-factor pickup coating MAE too high: {met_p}")
+
+        # (c) Exact unseen multi-factor non-watery thick-paste + stiff-wall + 0.71x weak-hand + 1.80x tactile drift trial (seed=6105)
+        sd_c = 6105
+        rng_c = np.random.default_rng(sd_c * 6151)
+        fill_c = float(rng_c.uniform(0.16, 0.86))
+        visc_c = float(rng_c.uniform(0.78, 2.15))
+        kw_c = float(rng_c.uniform(0.52, 2.05))
+        py_c = float(np.clip(1450.0 * (visc_c ** 0.50) * rng_c.uniform(0.86, 1.14), 1180.0, 2250.0))
+        tac_c = float(rng_c.uniform(0.45, 2.15))
+        tq_c = float(rng_c.uniform(0.66, 1.15))
+        cdel_c = float(rng_c.uniform(0.20, 0.50))
+        dr_c = DomainRandomizationConfig(
+            enabled=True,
+            yield_pressure_range_pa=(py_c, py_c),
+            flow_coeff_scale_range=(float(rng_c.uniform(0.86, 1.16)),) * 2,
+            wiping_force_range_n=(float(rng_c.uniform(0.80, 1.75)),) * 2,
+            tactile_global_gain_range=(tac_c, tac_c),
+            tactile_gain_range=(0.85, 1.15),
+            tactile_bias_std_n=0.55,
+            tactile_noise_std_n=0.28,
+            tactile_dead_pad_prob=0.30,
+            hand_torque_scale_range=(tq_c, tq_c),
+            camera_delay_range_s=(cdel_c, cdel_c),
+            action_delay_steps_max=int(rng_c.integers(0, 4)),
+        )
+        env_c = MuJoCoFR3RH5DG2Backend(
+            cfg=self.cfg, fill_ratio=fill_c, viscosity_scale=visc_c, wall_stiffness_scale=kw_c,
+            dr_cfg=dr_c, enable_camera=True, update_visuals=False, start_mode="in_hand", seed=sd_c,
+        )
+        pol_c = Sim2RealBottlePolicy(cfg=self.cfg, kin=env_c.kin, mode="sim2real_neural", checkpoint_path=self.cfg.policy_checkpoint, enable_camera_adapt=True)
+        met_c = compute_metrics(run_episode(env_c, pol_c, self.cfg, max_steps=260, verbose=False), self.cfg)
+        env_c.stop()
+        self.assertLess(met_c["mae_mm"], 1.5, f"Multi-factor non-watery thick-paste coating MAE too high: {met_c}")
+        self.assertGreaterEqual(met_c["pass_rate_pct"], 55.0, f"Multi-factor coating pass rate too low: {met_c}")
+        self.assertLess(met_c["corner_overshoot_pct"], 65.0, f"Multi-factor coating corner overshoot too high: {met_c}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

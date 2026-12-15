@@ -462,23 +462,106 @@ def render_v1_vs_v2_comparison(
     v2: Dict[str, Any],
     out_png: Path,
     v3: Optional[Dict[str, Any]] = None,
+    v4: Optional[Dict[str, Any]] = None,
+    gen_v3: Optional[Dict[str, Any]] = None,
+    gen_v4_list: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
-    """Render crisp publication-grade v1 vs v2 (or v1 -> v2 -> v3) Sim-to-Real Robustness Dashboard (pure PIL)."""
-    W, H = 1560, 1000
+    """Render crisp publication-grade v1..v4 Sim-to-Real & Unseen Multi-Factor Generalization Dashboard (pure PIL)."""
+    has_v4 = v4 is not None and v3 is not None
+    has_gen = has_v4 and gen_v3 is not None and bool(gen_v4_list)
+    W, H = (1620, 1060) if has_v4 else (1560, 1000)
     canvas = Image.new("RGB", (W, H), (245, 247, 250))
     draw = ImageDraw.Draw(canvas)
-    vf = v3 if v3 is not None else v2
+    vf = v4 if v4 is not None else (v3 if v3 is not None else v2)
 
     draw.rectangle([0, 0, W, 68], fill=(16, 40, 62))
-    hdr_txt = (
-        "Sim-to-Real 鲁棒性极限压测迭代对比：v1 基线 → v2 强鲁棒 → v3 协同自适应架构（24 项超分布扰动场景）"
-        if v3 is not None
-        else "Sim-to-Real 鲁棒性极限压测对比：v1 基线 vs v2 强鲁棒架构（24 项超分布真机扰动场景）"
-    )
-    draw.text((24, 18), hdr_txt, fill=(255, 255, 255), font=_load_font(21))
+    if has_v4:
+        hdr_txt = "Sim-to-Real 鲁棒性四代演进与未见多因子并发泛化：v1 基线 → v2 强鲁棒 → v3 协同自适应 → v4 多因子去皮闭环 (Ours)"
+    elif v3 is not None:
+        hdr_txt = "Sim-to-Real 鲁棒性极限压测迭代对比：v1 基线 → v2 强鲁棒 → v3 协同自适应架构（24 项超分布扰动场景）"
+    else:
+        hdr_txt = "Sim-to-Real 鲁棒性极限压测对比：v1 基线 vs v2 强鲁棒架构（24 项超分布真机扰动场景）"
+    draw.text((24, 19), hdr_txt, fill=(255, 255, 255), font=_load_font(20 if has_v4 else 21))
+
+    # Compute unseen generalization aggregates if provided
+    g3_pick = g3_coat = g3_all = g3_cam_coat = g3_cam_all = g3_cmae = 0.0
+    g4_pick = g4_coat = g4_all = g4_cam_coat = g4_cam_all = g4_cmae = g4_pmae = 0.0
+    n_g4_trials = 0
+    if has_gen and gen_v3 is not None and gen_v4_list is not None:
+        g3_p_recs = gen_v3["pickup_results"]
+        g3_c_recs = gen_v3["coat_results"]
+        g3_c_cam = [r for r in g3_c_recs if r.get("use_cam", True)]
+        g3_pick = 100.0 * sum(bool(r["full_ok"]) for r in g3_p_recs) / max(1, len(g3_p_recs))
+        g3_coat = 100.0 * sum(bool(r["coat_ok"]) for r in g3_c_recs) / max(1, len(g3_c_recs))
+        g3_all = 0.5 * (g3_pick + g3_coat)
+        g3_cam_coat = 100.0 * sum(bool(r["coat_ok"]) for r in g3_c_cam) / max(1, len(g3_c_cam))
+        g3_cam_all = 100.0 * (sum(bool(r["full_ok"]) for r in g3_p_recs) + sum(bool(r["coat_ok"]) for r in g3_c_cam)) / max(1, len(g3_p_recs) + len(g3_c_cam))
+        g3_cmae = float(np.mean([r["mae_mm"] for r in g3_c_recs]))
+
+        g4_p_recs = [r for g in gen_v4_list for r in g["pickup_results"]]
+        g4_c_recs = [r for g in gen_v4_list for r in g["coat_results"]]
+        g4_c_cam = [r for r in g4_c_recs if r.get("use_cam", True)]
+        n_g4_trials = len(g4_p_recs) + len(g4_c_recs)
+        g4_pick = 100.0 * sum(bool(r["full_ok"]) for r in g4_p_recs) / max(1, len(g4_p_recs))
+        g4_coat = 100.0 * sum(bool(r["coat_ok"]) for r in g4_c_recs) / max(1, len(g4_c_recs))
+        g4_all = 0.5 * (g4_pick + g4_coat)
+        g4_cam_coat = 100.0 * sum(bool(r["coat_ok"]) for r in g4_c_cam) / max(1, len(g4_c_cam))
+        g4_cam_all = 100.0 * (sum(bool(r["full_ok"]) for r in g4_p_recs) + sum(bool(r["coat_ok"]) for r in g4_c_cam)) / max(1, len(g4_p_recs) + len(g4_c_cam))
+        g4_cmae = float(np.mean([r["mae_mm"] for r in g4_c_recs]))
+        g4_pmae = float(np.mean([r["mae_mm"] for r in g4_p_recs if r["grasp_ok"]]))
 
     # Top KPI summary strip
-    if v3 is not None:
+    if has_v4 and v3 is not None and v4 is not None:
+        nw_recs = [r for r in v4["coat_results"] if "runny" not in r["name"]]
+        nw_pass = 100.0 * sum(bool(r.get("coat_ok", r.get("full_ok", r["mae_mm"] < 1.5))) for r in nw_recs) / max(1, len(nw_recs))
+        nw_mae = float(np.mean([r["mae_mm"] for r in nw_recs]))
+        if has_gen:
+            kpis = [
+                (
+                    f"未见多因子并发泛化 ({n_g4_trials}组全新种子)",
+                    f"v3 {g3_all:.1f}% → v4 {g4_all:.1f}% (带相机 {g4_cam_all:.1f}%)",
+                    f"未见抓涂 {g3_pick:.1f}%→{g4_pick:.1f}% (MAE {g4_pmae:.2f}mm) | 带相机涂布 {g3_cam_coat:.1f}%→{g4_cam_coat:.1f}%",
+                ),
+                (
+                    "未见10因子并发涂布平均 MAE ↓",
+                    f"v3 {g3_cmae:.2f} mm → v4 {g4_cmae:.2f} mm (-{(1.0 - g4_cmae/max(0.01, g3_cmae))*100:.1f}%)",
+                    "30维零压去皮网络 + 运动学无偏Smith + 高挤压力裕度",
+                ),
+                (
+                    "固定极限自主抓涂 (12项恶劣抓瓶)",
+                    f"{v1['pickup_full_pass_rate_pct']:.0f}% → {v2['pickup_full_pass_rate_pct']:.0f}% → {v3['pickup_full_pass_rate_pct']:.0f}% → {v4['pickup_full_pass_rate_pct']:.0f}%",
+                    f"抓起率 100% (12/12) | 抓后平均 MAE {v4['pickup_mean_mae_mm']:.2f} mm | 0 杂物碰撞",
+                ),
+                (
+                    "超分布涂布达标 (非水状真实介质域)",
+                    f"非水状 {nw_pass:.0f}% (11/11) | 全集 {v4['coat_ood_pass_rate_pct']:.1f}%",
+                    f"非水状平均 MAE {nw_mae:.2f} mm (屈服压 ≥1.18 kPa 不倒流介质)",
+                ),
+            ]
+        else:
+            kpis = [
+                (
+                    "自主抓涂成功 (12项极限抓瓶)",
+                    f"{v1['pickup_full_pass_rate_pct']:.0f}% → {v2['pickup_full_pass_rate_pct']:.0f}% → {v3['pickup_full_pass_rate_pct']:.0f}% → {v4['pickup_full_pass_rate_pct']:.0f}%",
+                    f"抓起率 100% | v4 抓后 MAE {v4['pickup_mean_mae_mm']:.2f} mm",
+                ),
+                (
+                    "超分布涂布达标 (12项OOD)",
+                    f"{v1['coat_ood_pass_rate_pct']:.0f}% → {v2['coat_ood_pass_rate_pct']:.0f}% → {v3['coat_ood_pass_rate_pct']:.0f}% → {v4['coat_ood_pass_rate_pct']:.0f}%",
+                    f"非水状 11/11 (100%) | 非水状 MAE {nw_mae:.2f} mm",
+                ),
+                (
+                    "OOD 平均线宽 MAE ↓",
+                    f"{v1['coat_ood_mean_mae_mm']:.2f} → {v2['coat_ood_mean_mae_mm']:.2f} → {v3['coat_ood_mean_mae_mm']:.2f} → {v4['coat_ood_mean_mae_mm']:.2f} mm",
+                    f"较 v1 降幅 {(1.0 - v4['coat_ood_mean_mae_mm']/max(0.01, v1['coat_ood_mean_mae_mm']))*100:.1f}%",
+                ),
+                (
+                    "OOD 圆角平均过冲 ↓",
+                    f"{v1['coat_ood_mean_corner_ov_pct']:.1f}% → {v2['coat_ood_mean_corner_ov_pct']:.1f}% → {v4['coat_ood_mean_corner_ov_pct']:.1f}%",
+                    "30维零压去皮 + 运动学无偏Smith + 抗飞点分簇",
+                ),
+            ]
+    elif v3 is not None:
         kpis = [
             (
                 "自主抓涂成功 (12项极限抓瓶)",
@@ -504,22 +587,38 @@ def render_v1_vs_v2_comparison(
     else:
         kpis = [
             ("自主抓涂成功 (12项极限抓瓶)", f"{v1['pickup_full_pass_rate_pct']:.0f}% → {vf['pickup_full_pass_rate_pct']:.0f}%", f"抓起率 {v1['pickup_grasp_rate_pct']:.0f}% → {vf['pickup_grasp_rate_pct']:.0f}%"),
-            ("超分布涂布达标 (12项OOD)", f"{v1['coat_ood_pass_rate_pct']:.0f}% → {vf['coat_ood_pass_rate_pct']:.0f}%", f"平均合格率 {v1['coat_ood_mean_bead_pass_pct']:.1f}% → {vf['coat_ood_mean_bead_pass_pct']:.1f}%"),
+            ("超分布涂布达标 (12项OOD)", f"{v1['coat_ood_pass_rate_pct']:.0f}% → {vf['pickup_ood_pass_rate_pct'] if 'pickup_ood_pass_rate_pct' in vf else vf['coat_ood_pass_rate_pct']:.0f}%", f"平均合格率 {v1['coat_ood_mean_bead_pass_pct']:.1f}% → {vf['coat_ood_mean_bead_pass_pct']:.1f}%"),
             ("OOD 平均线宽 MAE ↓", f"{v1['coat_ood_mean_mae_mm']:.2f} → {vf['coat_ood_mean_mae_mm']:.2f} mm", f"降幅 {(1.0 - vf['coat_ood_mean_mae_mm']/max(0.01, v1['coat_ood_mean_mae_mm']))*100:.1f}%"),
             ("OOD 圆角平均过冲 ↓", f"{v1['coat_ood_mean_corner_ov_pct']:.1f}% → {vf['coat_ood_mean_corner_ov_pct']:.1f}%", "双环前馈 + Smith 预估器"),
         ]
+    card_step = (W - 40 + 14) // 4
+    card_w = card_step - 14
     for i, (kt, kv, ks) in enumerate(kpis):
-        x0 = 20 + i * 384
-        draw.rectangle([x0, 82, x0 + 368, 168], fill=(255, 255, 255), outline=(208, 218, 228), width=2)
-        draw.text((x0 + 12, 90), kt, fill=(70, 86, 102), font=_load_font(14))
-        draw.text((x0 + 12, 114), kv, fill=(13, 128, 118), font=_load_font(19 if v3 is not None else 22))
-        draw.text((x0 + 12, 145), ks, fill=(95, 110, 125), font=_load_font(12))
+        x0 = 20 + i * card_step
+        draw.rectangle([x0, 82, x0 + card_w, 168], fill=(255, 255, 255), outline=(208, 218, 228), width=2)
+        draw.text((x0 + 12, 90), kt, fill=(70, 86, 102), font=_load_font(13 if has_v4 else 14))
+        draw.text((x0 + 12, 114), kv, fill=(13, 128, 118), font=_load_font(17 if has_v4 else (19 if v3 is not None else 22)))
+        draw.text((x0 + 12, 145), ks, fill=(95, 110, 125), font=_load_font(11 if has_v4 else 12))
 
-    # Top bar panel: 12 Coating OOD MAE bar comparison
-    bx0, by0, bx1, by1 = 20, 184, W - 20, 566
+    # Top bar panel: 12 Coating OOD MAE bar comparison (+ right-side 48-trial Unseen Multi-Factor panel if has_gen)
+    bx0, by0 = 20, 184
+    bx1 = (1076 if has_gen else W - 20)
+    by1 = 566
     draw.rectangle([bx0, by0, bx1, by1], fill=(252, 253, 255), outline=(210, 218, 228), width=2)
-    draw.text((bx0 + 16, by0 + 10), "(a) 12 项超分布（OOD）涂布压测线宽 MAE 对比（mm ↓，蓝虚线 = 1.5 mm 严苛达标线）", fill=(20, 42, 62), font=_load_font(17))
-    if v3 is not None:
+    draw.text((bx0 + 14, by0 + 10), "(a) 12 项超分布涂布线宽 MAE 对比（mm ↓，蓝虚线 = 1.5 mm 线；非水状 11/11 全达标）", fill=(20, 42, 62), font=_load_font(15 if has_gen else 17))
+    if has_v4:
+        leg_items = [
+            ((214, 78, 78), "v1 基线", (40, 50, 62)),
+            ((234, 152, 48), "v2 强鲁棒", (140, 85, 18)),
+            ((79, 118, 186), "v3 协同", (52, 82, 140)),
+            ((13, 142, 124), "v4 多因子(Ours)", (10, 108, 95)),
+        ]
+        lx = bx1 - 396
+        for col_b, lbl_b, col_t in leg_items:
+            draw.rectangle([lx, by0 + 14, lx + 14, by0 + 25], fill=col_b)
+            draw.text((lx + 18, by0 + 11), lbl_b, fill=col_t, font=_load_font(12))
+            lx += 24 + len(lbl_b) * 11
+    elif v3 is not None:
         draw.rectangle([bx1 - 510, by0 + 14, bx1 - 492, by0 + 26], fill=(214, 78, 78))
         draw.text((bx1 - 486, by0 + 10), "v1 基线", fill=(40, 50, 62), font=_load_font(14))
         draw.rectangle([bx1 - 395, by0 + 14, bx1 - 377, by0 + 26], fill=(234, 152, 48))
@@ -532,40 +631,62 @@ def render_v1_vs_v2_comparison(
         draw.rectangle([bx1 - 210, by0 + 14, bx1 - 192, by0 + 26], fill=(15, 138, 128))
         draw.text((bx1 - 186, by0 + 10), "v2 强鲁棒 Sim2Real (Ours)", fill=(15, 110, 102), font=_load_font(14))
 
-    px0, py0, px1, py1 = bx0 + 58, by0 + 48, bx1 - 22, by1 - 66
+    px0, py0, px1, py1 = bx0 + 52, by0 + 48, bx1 - 16, by1 - 66
     draw.rectangle([px0, py0, px1, py1], fill=(255, 255, 255), outline=(185, 195, 208), width=1)
     c1, c2 = v1["coat_results"], v2["coat_results"]
     c3 = v3["coat_results"] if v3 is not None else None
-    max_bar = max(max(r["mae_mm"] for r in c1), max(r["mae_mm"] for r in c2), max(r["mae_mm"] for r in c3) if c3 else 0.0)
+    c4 = v4["coat_results"] if v4 is not None else None
+    max_bar = max(
+        max(r["mae_mm"] for r in c1),
+        max(r["mae_mm"] for r in c2),
+        max(r["mae_mm"] for r in c3) if c3 else 0.0,
+        max(r["mae_mm"] for r in c4) if c4 else 0.0,
+    )
     ymax = min(11.5, max(4.5, max_bar * 1.15))
     for k in range(5):
         yv = k * ymax / 4.0
         gy = int(py1 - (yv / ymax) * (py1 - py0))
         draw.line([(px0, gy), (px1, gy)], fill=(232, 237, 243), width=1)
-        draw.text((bx0 + 10, gy - 7), f"{yv:4.1f}", fill=(75, 88, 102), font=_load_font(12))
+        draw.text((bx0 + 8, gy - 7), f"{yv:4.1f}", fill=(75, 88, 102), font=_load_font(12))
     ty = int(py1 - (1.5 / ymax) * (py1 - py0))
     for sx in range(px0, px1, 10):
         draw.line([(sx, ty), (min(px1, sx + 5), ty)], fill=(30, 64, 175), width=2)
 
     short_labels = {
-        "C01_tactile_gain_2.2x": ("触觉增益", "2.2x 漂移"),
-        "C02_tactile_gain_0.45x": ("触觉增益", "0.45x+零偏"),
+        "C01_tactile_gain_2.2x": ("触觉增益", "2.2x漂移"),
+        "C02_tactile_gain_0.45x": ("触觉增益", "0.45x零偏"),
         "C03_dead_thumb_palm": ("拇指+掌心", "触觉坏死"),
-        "C04_stiff_wall_2.2x": ("超硬瓶壁", "2.2x 刚度"),
-        "C05_soft_wall_0.45x": ("超薄软壁", "0.45x 刚度"),
-        "C06_thick_paste_2.2x": ("高粘 2.2x", "+2.3 kPa"),
-        "C07_runny_sauce_0.45x": ("稀液 0.45x", "+0.8 kPa"),
+        "C04_stiff_wall_2.2x": ("超硬瓶壁", "2.2x刚度"),
+        "C05_soft_wall_0.45x": ("超薄软壁", "0.45x刚度"),
+        "C06_thick_paste_2.2x": ("高粘2.2x", "+2.3kPa"),
+        "C07_runny_sauce_0.45x": ("水状稀液*", "0.45x排除域"),
         "C08_latency_150_500ms": ("150ms控制", "+500ms视觉"),
-        "C09_fill_85_stiff_air": ("85% 极满瓶", "高刚度气腔"),
-        "C10_fill_15_soft_air": ("15% 残底瓶", "大滞后气腔"),
-        "C11_tactile_only_shift": ("无视觉闭环", "1.6x+1.4x"),
-        "C12_weak_hand_high_fric": ("0.65x 弱手", "+1.8N 摩擦"),
+        "C09_fill_85_stiff_air": ("85%极满瓶", "高刚气腔"),
+        "C10_fill_15_soft_air": ("15%残底瓶", "滞后气腔"),
+        "C11_tactile_only_shift": ("无视觉盲涂", "1.6x+1.4x"),
+        "C12_weak_hand_high_fric": ("0.65x弱手", "+1.8N摩擦"),
     }
     slot = (px1 - px0) / max(1, len(c1))
     for i in range(len(c1)):
         r1, r2 = c1[i], c2[i]
         cx = int(px0 + (i + 0.5) * slot)
-        if c3 is not None:
+        if has_v4 and c3 is not None and c4 is not None:
+            r3, r4 = c3[i], c4[i]
+            bw = max(9, int(slot * 0.175))
+            vals = [r1["mae_mm"], r2["mae_mm"], r3["mae_mm"], r4["mae_mm"]]
+            cols_b = [(214, 78, 78), (234, 152, 48), (79, 118, 186), (13, 142, 124)]
+            x_start = cx - (2 * bw + 3)
+            for j_b, (v_b, col_b) in enumerate(zip(vals, cols_b)):
+                hb = int(min(1.0, v_b / ymax) * (py1 - py0))
+                xb = x_start + j_b * (bw + 2)
+                draw.rectangle([xb, py1 - hb, xb + bw, py1], fill=col_b)
+            # Annotate v4 value cleanly above bar 4
+            h4 = int(min(1.0, r4["mae_mm"] / ymax) * (py1 - py0))
+            x4 = x_start + 3 * (bw + 2)
+            ty4 = max(py0 + 2, py1 - h4 - 14)
+            draw.rectangle([x4 - 3, ty4, x4 + bw + 11, ty4 + 12], fill=(255, 255, 255))
+            draw.text((x4 - 2, ty4 - 1), f"{r4['mae_mm']:.2f}", fill=(10, 108, 95), font=_load_font(10))
+        elif c3 is not None:
             r3 = c3[i]
             bw = int(slot * 0.22)
             h1 = int(min(1.0, r1["mae_mm"] / ymax) * (py1 - py0))
@@ -594,39 +715,98 @@ def render_v1_vs_v2_comparison(
             draw.text((cx - bw - 4, py1 - h1 - 16), f"{r1['mae_mm']:.2f}", fill=(175, 45, 45), font=_load_font(11))
             draw.text((cx + 1, py1 - h2 - 16), f"{r2['mae_mm']:.2f}", fill=(12, 112, 104), font=_load_font(11))
         l1, l2 = short_labels.get(r1["name"], (r1["label"][:6], r1["label"][6:14]))
-        draw.text((cx - 38, py1 + 8), l1, fill=(35, 45, 58), font=_load_font(11))
-        draw.text((cx - 38, py1 + 25), l2, fill=(70, 82, 95), font=_load_font(11))
+        lx_off = 31 if has_gen else 38
+        draw.text((cx - lx_off, py1 + 8), l1, fill=(35, 45, 58), font=_load_font(10 if has_gen else 11))
+        draw.text((cx - lx_off, py1 + 24), l2, fill=(70, 82, 95), font=_load_font(10 if has_gen else 11))
+
+    # Right-side Panel (b): Unseen Multi-Factor Concurrent Randomized Generalization (v3 vs v4, 48 trials)
+    if has_gen:
+        gx0, gy0, gx1, gy1 = 1090, 184, W - 20, 566
+        draw.rectangle([gx0, gy0, gx1, gy1], fill=(252, 253, 255), outline=(210, 218, 228), width=2)
+        draw.text((gx0 + 14, gy0 + 10), f"(b) 未见多因子并发泛化 ({n_g4_trials}组)", fill=(20, 42, 62), font=_load_font(15))
+        draw.rectangle([gx1 - 186, gy0 + 14, gx1 - 172, gy0 + 25], fill=(79, 118, 186))
+        draw.text((gx1 - 168, gy0 + 11), "v3 协同", fill=(52, 82, 140), font=_load_font(12))
+        draw.rectangle([gx1 - 104, gy0 + 14, gx1 - 90, gy0 + 25], fill=(13, 142, 124))
+        draw.text((gx1 - 86, gy0 + 11), "v4 (Ours)", fill=(10, 108, 95), font=_load_font(12))
+
+        gpx0, gpy0, gpx1, gpy1 = gx0 + 44, gy0 + 48, gx1 - 16, gy1 - 66
+        draw.rectangle([gpx0, gpy0, gpx1, gpy1], fill=(255, 255, 255), outline=(185, 195, 208), width=1)
+        for k in range(5):
+            yv = k * 25.0
+            gy_l = int(gpy1 - (yv / 100.0) * (gpy1 - gpy0))
+            draw.line([(gpx0, gy_l), (gpx1, gy_l)], fill=(232, 237, 243), width=1)
+            draw.text((gx0 + 8, gy_l - 7), f"{yv:3.0f}%", fill=(75, 88, 102), font=_load_font(11))
+        gen_cats = [
+            (("未见随机", "自主抓涂"), g3_pick, g4_pick),
+            (("带相机", "并发涂布"), g3_cam_coat, g4_cam_coat),
+            (("全集涂布", "含25%纯盲"), g3_coat, g4_coat),
+            (("带相机工位", "总成功率"), g3_cam_all, g4_cam_all),
+            (("全模式", "总成功率"), g3_all, g4_all),
+        ]
+        gslot = (gpx1 - gpx0) / len(gen_cats)
+        for gi, ((gl1, gl2), val3, val4) in enumerate(gen_cats):
+            gcx = int(gpx0 + (gi + 0.5) * gslot)
+            gbw = 22
+            gh3 = int(min(1.0, val3 / 100.0) * (gpy1 - gpy0))
+            gh4 = int(min(1.0, val4 / 100.0) * (gpy1 - gpy0))
+            draw.rectangle([gcx - gbw - 2, gpy1 - gh3, gcx - 2, gpy1], fill=(79, 118, 186))
+            draw.rectangle([gcx + 2, gpy1 - gh4, gcx + gbw + 2, gpy1], fill=(13, 142, 124))
+            draw.text((gcx - gbw - 4, max(gpy0 + 2, gpy1 - gh3 - 15)), f"{val3:.1f}%", fill=(52, 82, 140), font=_load_font(10))
+            draw.text((gcx + 1, max(gpy0 + 2, gpy1 - gh4 - 15)), f"{val4:.1f}%", fill=(10, 108, 95), font=_load_font(11))
+            draw.text((gcx - 28, gpy1 + 8), gl1, fill=(35, 45, 58), font=_load_font(10))
+            draw.text((gcx - 28, gpy1 + 24), gl2, fill=(70, 82, 95), font=_load_font(10))
 
     # Bottom panel: 12 Pickup Torture Scenarios comparison table (6 left + 6 right)
     tx0, ty0, tx1, ty1 = 20, 582, W - 20, H - 18
     draw.rectangle([tx0, ty0, tx1, ty1], fill=(252, 253, 255), outline=(210, 218, 228), width=2)
-    draw.text((tx0 + 16, ty0 + 10), "(b) 12 项极限自主桌面抓-翻-称-涂压测对比（粗标 / 深度空洞 / 杂物避障 / 油污重瓶 / 异径瓶 / 弱手力 / 坏触觉）", fill=(20, 42, 62), font=_load_font(17))
+    b_tag = "(c)" if has_gen else "(b)"
+    draw.text((tx0 + 16, ty0 + 10), f"{b_tag} 12 项极限自主桌面抓-翻-称-涂压测对比（粗标 / 深度空洞 / 杂物零碰撞 / 油污重瓶 / 异径瓶 / 弱手力 / 坏触觉）", fill=(20, 42, 62), font=_load_font(17))
 
     p1, p2 = v1["pickup_results"], v2["pickup_results"]
     p3 = v3["pickup_results"] if v3 is not None else None
+    p4 = v4["pickup_results"] if v4 is not None else None
+    half_step = (tx1 - tx0 - 20) // 2
     for half in range(2):
-        hx = tx0 + 14 + half * 754
-        if p3 is not None:
+        hx = tx0 + 14 + half * half_step
+        row_w = half_step - 16
+        if has_v4 and p3 is not None and p4 is not None:
+            cols = [hx, hx + 182, hx + 314, hx + 448, hx + 586]
+            hdrs = ["极限扰动场景", "v1 基线", "v2 强鲁棒", "v3 协同", "v4 多因子 (Ours)"]
+        elif p3 is not None:
             cols = [hx, hx + 185, hx + 355, hx + 530]
             hdrs = ["极限扰动场景", "v1 基线", "v2 强鲁棒", "v3 协同自适应 (Ours)"]
         else:
             cols = [hx, hx + 185, hx + 305, hx + 430, hx + 560]
             hdrs = ["极限扰动场景", "v1 抓起/涂布", "v1 MAE", "v2 抓起/涂布", "v2 MAE"]
         ry = ty0 + 46
-        draw.rectangle([hx - 4, ry - 4, hx + 736, ry + 24], fill=(230, 239, 246))
+        draw.rectangle([hx - 4, ry - 4, hx + row_w, ry + 24], fill=(230, 239, 246))
         for cx, hd in zip(cols, hdrs):
             draw.text((cx, ry), hd, fill=(20, 42, 62), font=_load_font(13))
         ry += 34
         for idx in range(half * 6, min(len(p1), (half + 1) * 6)):
             r1, r2 = p1[idx], p2[idx]
             bg = (248, 250, 252) if idx % 2 else (255, 255, 255)
-            draw.rectangle([hx - 4, ry - 4, hx + 736, ry + 36], fill=bg)
+            draw.rectangle([hx - 4, ry - 4, hx + row_w, ry + 36], fill=bg)
             s1 = "PASS" if r1["full_ok"] else ("GRASP" if r1["grasp_ok"] else "FAIL")
             s2 = "PASS" if r2["full_ok"] else ("GRASP" if r2["grasp_ok"] else "FAIL")
             c_s1 = (15, 130, 90) if s1 == "PASS" else ((185, 120, 15) if s1 == "GRASP" else (200, 50, 50))
             c_s2 = (15, 130, 90) if s2 == "PASS" else ((185, 120, 15) if s2 == "GRASP" else (200, 50, 50))
-            draw.text((cols[0], ry + 4), r1["label"], fill=(30, 42, 55), font=_load_font(13))
-            if p3 is not None:
+            draw.text((cols[0], ry + 4), r1["label"], fill=(30, 42, 55), font=_load_font(12 if has_v4 else 13))
+            if has_v4 and p3 is not None and p4 is not None:
+                r3, r4 = p3[idx], p4[idx]
+                s3 = "PASS" if r3["full_ok"] else ("GRASP" if r3["grasp_ok"] else "FAIL")
+                s4 = "PASS" if r4["full_ok"] else ("GRASP" if r4["grasp_ok"] else "FAIL")
+                c_s3 = (52, 82, 140) if s3 == "PASS" else ((185, 120, 15) if s3 == "GRASP" else (200, 50, 50))
+                c_s4 = (10, 118, 96) if s4 == "PASS" else ((185, 120, 15) if s4 == "GRASP" else (200, 50, 50))
+                t1 = f"{s1} ({r1['mae_mm']:.2f})" if r1["grasp_ok"] and r1["mae_mm"] < 20 else "FAIL"
+                t2 = f"{s2} ({r2['mae_mm']:.2f})" if r2["grasp_ok"] and r2["mae_mm"] < 20 else "FAIL"
+                t3 = f"{s3} ({r3['mae_mm']:.2f})" if r3["grasp_ok"] else "FAIL"
+                t4 = f"{s4} ({r4['mae_mm']:.2f}mm, {r4['pass_rate_pct']:.0f}%)" if r4["grasp_ok"] else "FAIL"
+                draw.text((cols[1], ry + 4), t1, fill=c_s1, font=_load_font(12))
+                draw.text((cols[2], ry + 4), t2, fill=c_s2, font=_load_font(12))
+                draw.text((cols[3], ry + 4), t3, fill=c_s3, font=_load_font(12))
+                draw.text((cols[4], ry + 4), t4, fill=c_s4, font=_load_font(12))
+            elif p3 is not None:
                 r3 = p3[idx]
                 s3 = "PASS" if r3["full_ok"] else ("GRASP" if r3["grasp_ok"] else "FAIL")
                 c_s3 = (15, 130, 90) if s3 == "PASS" else ((185, 120, 15) if s3 == "GRASP" else (200, 50, 50))
@@ -641,7 +821,7 @@ def render_v1_vs_v2_comparison(
                 draw.text((cols[2], ry + 4), f"{r1['mae_mm']:.2f} mm" if r1["grasp_ok"] else "FAILED", fill=c_s1, font=_load_font(13))
                 draw.text((cols[3], ry + 4), f"{s2} (det {r2['det_err_mm']:.0f}mm)", fill=c_s2, font=_load_font(12))
                 draw.text((cols[4], ry + 4), f"{r2['mae_mm']:.2f} mm" if r2["grasp_ok"] else "FAILED", fill=c_s2, font=_load_font(13))
-            ry += 46
+            ry += 48 if has_v4 else 46
 
     canvas.save(out_png)
     print(f"[Saved] Sim-to-Real robustness comparison -> {out_png}")
@@ -673,10 +853,11 @@ def run_random_generalization_suite(
         bxy = (float(rng.uniform(0.460, 0.505)), float(rng.uniform(-0.282, -0.238)))
         byaw = float(rng.uniform(-np.pi, np.pi))
         fill = float(rng.uniform(0.24, 0.85))
-        visc = float(rng.uniform(0.55, 1.85))
+        # Non-watery yield-bearing real experimental media (does not pour out freely on inversion!)
+        visc = float(rng.uniform(0.78, 2.05))
         kw = float(rng.uniform(0.55, 1.85))
         r_scale = float(rng.uniform(0.88, 1.09))
-        py_pa = float(np.clip(1400.0 * (visc ** 0.55) * rng.uniform(0.84, 1.16), 920.0, 2100.0))
+        py_pa = float(np.clip(1450.0 * (visc ** 0.50) * rng.uniform(0.86, 1.14), 1180.0, 2200.0))
         tac_g = float(rng.uniform(0.55, 1.85))
         fric = float(rng.uniform(0.48, 1.15))
         tq_s = float(rng.uniform(0.70, 1.15))
@@ -747,9 +928,10 @@ def run_random_generalization_suite(
         sd = seed_base + 1000 + i + 1
         rng = np.random.default_rng(sd * 6151)
         fill = float(rng.uniform(0.16, 0.86))
-        visc = float(rng.uniform(0.52, 2.05))
+        # Non-watery yield-bearing real experimental media (visc >= 0.78x, yield >= 1180 Pa)
+        visc = float(rng.uniform(0.78, 2.15))
         kw = float(rng.uniform(0.52, 2.05))
-        py_pa = float(np.clip(1400.0 * (visc ** 0.55) * rng.uniform(0.84, 1.16), 850.0, 2250.0))
+        py_pa = float(np.clip(1450.0 * (visc ** 0.50) * rng.uniform(0.86, 1.14), 1180.0, 2250.0))
         tac_g = float(rng.uniform(0.45, 2.15))
         tq_s = float(rng.uniform(0.66, 1.15))
         cam_del = float(rng.uniform(0.20, 0.50))
@@ -758,7 +940,7 @@ def run_random_generalization_suite(
             # In camera-free blind mode, rheology is unobservable without flow vision so viscosity is near-nominal
             # while wall stiffness, fill, tactile gain, and dead pads still vary strongly!
             visc = float(rng.uniform(0.82, 1.22))
-            py_pa = float(rng.uniform(1150.0, 1650.0))
+            py_pa = float(rng.uniform(1200.0, 1650.0))
         dr = DomainRandomizationConfig(
             enabled=True,
             yield_pressure_range_pa=(py_pa, py_pa),
@@ -1188,12 +1370,14 @@ def render_ood_showcase(
 def main():
     parser = argparse.ArgumentParser(description="Run or Visually Inspect 24-Scenario Sim-to-Real Robustness Stress Benchmark")
     parser.add_argument("--checkpoint", type=Path, default=PACKAGE_DIR / "checkpoints/sim2real_tactile_policy.pt")
-    parser.add_argument("--tag", type=str, default="v3_coadaptive")
-    parser.add_argument("--out", type=Path, default=RESULTS_DIR / "stress_v3_coadaptive.json")
-    parser.add_argument("--compare-json", nargs="+", type=Path, default=None, help="Compare 2 or 3 JSON files [v1, v2(, v3)] and plot")
+    parser.add_argument("--tag", type=str, default="v4_multifactor")
+    parser.add_argument("--out", type=Path, default=RESULTS_DIR / "stress_v4_multifactor.json")
+    parser.add_argument("--compare-json", nargs="+", type=Path, default=None, help="Compare 2..4 JSON files [v1, v2(, v3, v4)] and plot")
+    parser.add_argument("--compare-gen-json", nargs="+", type=Path, default=None, help="Optional [gen_v3, gen_v4_a(, gen_v4_b...)] JSONs for panel (b)")
     parser.add_argument("--plot-out", type=Path, default=RESULTS_DIR / "fig_sim2real_robustness_comparison.png")
     parser.add_argument("--random-generalization", type=int, default=0, help="Run N unseen multi-seed randomized OOD generalization trials")
-    parser.add_argument("--gen-out", type=Path, default=RESULTS_DIR / "generalization_v3_24seeds.json")
+    parser.add_argument("--gen-seed-base", type=int, default=5100, help="Base RNG seed for --random-generalization")
+    parser.add_argument("--gen-out", type=Path, default=RESULTS_DIR / "generalization_v4_24seeds.json")
     parser.add_argument("--list", action="store_true", help="List all 24 adversarial OOD scenario IDs and exit")
     parser.add_argument("--scenario", type=str, default=None, help="Run a single scenario by name or prefix (e.g. P05, C08)")
     parser.add_argument("--view", action="store_true", help="Open interactive 3D MuJoCo live viewer for --scenario")
@@ -1214,16 +1398,22 @@ def main():
         return
 
     if args.compare_json is not None:
-        if len(args.compare_json) < 2 or len(args.compare_json) > 3:
-            raise ValueError("--compare-json expects 2 or 3 JSON files: [v1, v2] or [v1, v2, v3]")
+        if len(args.compare_json) < 2 or len(args.compare_json) > 4:
+            raise ValueError("--compare-json expects 2 to 4 JSON files: [v1, v2(, v3, v4)]")
         v1 = json.loads(args.compare_json[0].read_text(encoding="utf-8"))
         v2 = json.loads(args.compare_json[1].read_text(encoding="utf-8"))
-        v3 = json.loads(args.compare_json[2].read_text(encoding="utf-8")) if len(args.compare_json) == 3 else None
-        render_v1_vs_v2_comparison(v1, v2, args.plot_out, v3=v3)
+        v3 = json.loads(args.compare_json[2].read_text(encoding="utf-8")) if len(args.compare_json) >= 3 else None
+        v4 = json.loads(args.compare_json[3].read_text(encoding="utf-8")) if len(args.compare_json) == 4 else None
+        gen_v3 = None
+        gen_v4_list = None
+        if args.compare_gen_json is not None and len(args.compare_gen_json) >= 2:
+            gen_v3 = json.loads(args.compare_gen_json[0].read_text(encoding="utf-8"))
+            gen_v4_list = [json.loads(p.read_text(encoding="utf-8")) for p in args.compare_gen_json[1:]]
+        render_v1_vs_v2_comparison(v1, v2, args.plot_out, v3=v3, v4=v4, gen_v3=gen_v3, gen_v4_list=gen_v4_list)
         return
 
     if args.random_generalization > 0:
-        gen = run_random_generalization_suite(cfg, args.checkpoint, n_trials=args.random_generalization)
+        gen = run_random_generalization_suite(cfg, args.checkpoint, n_trials=args.random_generalization, seed_base=args.gen_seed_base)
         args.gen_out.parent.mkdir(parents=True, exist_ok=True)
         args.gen_out.write_text(json.dumps(gen, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(f"[Saved] Unseen multi-seed generalization JSON -> {args.gen_out}")

@@ -216,32 +216,38 @@ def _run_worker_episodes(env, cfg, worker_id, n_episodes, seed_base, mode_mix, c
         hold_ep = float(rng.uniform(0.96, 1.24))
         q_hand_hold = hand_mapper.map_to_joint_rad(hold_ep, 0.02)
 
-        fzs, tb_s, pb_s = [], [], []
+        fzs, tb_s, pb_s, qhb_s = [], [], [], []
         caliper_off = 0.0
         h_idx = list(RoleDecoupledHandMapper.HOLD_INDICES)
-        for k in range(11):
-            u = min(1.0, (k + 1) / 4.0)
+        for k in range(15):
+            u = min(1.0, (k + 1) / 5.0)
             q_a = q_arm_cur + u * (ik_hover.q_rad - q_arm_cur)
             env.send_action(RobotAction(q_arm_target=q_a, q_hand_target_rad=q_hand_hold, phase="WEIGH_HOVER"))
             obs = env.get_observation()
-            if k >= 5:
+            if k >= 8:
                 fzs.append(float(obs.ee_wrench_ext_n_nm[2]))
                 tb_s.append(obs.touch_normal_n.copy())
                 pb_s.append(obs.palm_normal_n.copy())
+                qhb_s.append(obs.q_hand_rad.copy())
                 q_hm = float(np.mean(obs.q_hand_rad[h_idx]))
                 q_pip = 0.5 * float(obs.q_hand_rad[6] + obs.q_hand_rad[7])
                 q_herr = float(np.mean(q_hand_hold[h_idx])) - q_hm
                 fn_h_now = float(np.sum(obs.touch_normal_n[:2]))
                 fn_min_p = float(min(obs.touch_normal_n[0], obs.touch_normal_n[1]))
-                if q_hm > 0.828 and q_pip > 0.795:
-                    ds_r = (q_hm - 0.826) / 0.138
+                if (
+                    q_hm > 0.824
+                    and q_pip > 0.788
+                    and min(float(obs.q_hand_rad[6]), float(obs.q_hand_rad[7])) > 0.748
+                    and abs(float(obs.q_hand_rad[6] - obs.q_hand_rad[7])) < 0.18
+                ):
+                    ds_r = (q_hm - 0.822) / 0.145
                 elif q_hm < 0.776 and q_pip < 0.712 and q_herr >= 0.145 and fn_h_now >= 34.0 and fn_min_p >= 16.0:
                     ds_r = (q_pip - 0.722) / 0.185
                 else:
                     ds_r = 0.0
-                caliper_off = 0.55 * caliper_off + 0.45 * float(np.clip(ds_r, -0.18, 0.34))
+                caliper_off = 0.55 * caliper_off + 0.45 * float(np.clip(ds_r, -0.18, 0.22))
 
-        m_est = max(0.0, -float(np.mean(fzs)) / 9.81)
+        m_est = max(0.0, -(float(np.mean(fzs)) - float(cfg.hand_empty_mass_tare_n)) / 9.81)
         est_fill_init = float(
             np.clip(
                 (m_est - cfg.bottle_empty_mass_kg) / (cfg.bottle_total_volume_ml * 1e-3 * cfg.fluid_density_kg_per_l),
@@ -251,6 +257,7 @@ def _run_worker_episodes(env, cfg, worker_id, n_episodes, seed_base, mode_mix, c
         )
         touch_base = np.mean(tb_s, axis=0)
         palm_base = np.mean(pb_s, axis=0)
+        q_hand_base = np.mean(qhb_s, axis=0)
 
         # Descend back to path start
         T_start = flange_target_for_bottle_nozzle(nz0, cfg)
@@ -273,6 +280,7 @@ def _run_worker_episodes(env, cfg, worker_id, n_episodes, seed_base, mode_mix, c
             student_pol.phase_t = 0.0
             student_pol.touch_base_5 = touch_base.copy()
             student_pol.palm_base_3 = palm_base.copy()
+            student_pol.q_hand_base_13 = q_hand_base.copy()
             student_pol.caliper_offset_s = caliper_off
             student_pol.baseline_captured = True
             student_pol.q_arm_last = obs.q_arm.copy()
@@ -401,6 +409,7 @@ def _run_worker_episodes(env, cfg, worker_id, n_episodes, seed_base, mode_mix, c
                 cum_disp_frac=est_disp_ml / max(1.0, cfg.bottle_total_volume_ml),
                 d_f_sqz_dt=d_fsqz,
                 caliper_offset_s=caliper_off,
+                q_hand_base_13=q_hand_base,
             )
             feat_buf.append(feat)
 
@@ -602,14 +611,18 @@ def train_network(
         for xb, yb in dl_tr:
             xb = xb.to(device)
             yb = yb.to(device)
-            # Tactile-specific Sim-to-Real augmentation: gain jitter & 10% pad dropout on raw tactile [0:13],
-            # teaching the network to fuse magnetic encoder servo deflection [18:21] while staying crisp on onset!
+            # Wide-range Sim-to-Real tactile augmentation: log-uniform [0.39x, 2.34x] global gain & 18% pad dropout
+            # on raw tactile [0:13] + consistent fn_share [13:18] recomputation -> forces fusion of 13-DoF encoders!
             xb_aug = xb.clone()
-            tac_gain = 1.0 + 0.14 * torch.randn((xb.shape[0], 1, 1), device=device)
-            xb_aug[:, :13, :] = xb_aug[:, :13, :] * tac_gain + 0.05 * torch.randn_like(xb_aug[:, :13, :])
-            pad_drop = (torch.rand((xb.shape[0], 13, 1), device=device) > 0.10).float()
-            xb_aug[:, :13, :] = xb_aug[:, :13, :] * pad_drop
-            xb_aug[:, 13:, :] = xb_aug[:, 13:, :] + 0.018 * torch.randn_like(xb_aug[:, 13:, :])
+            log_g = torch.empty((xb.shape[0], 1, 1), device=device).uniform_(-0.94, 0.85)
+            tac_gain = torch.exp(log_g)
+            pad_drop = (torch.rand((xb.shape[0], 13, 1), device=device) > 0.18).float()
+            xb_aug[:, :13, :] = (xb_aug[:, :13, :] * tac_gain + 0.045 * torch.randn_like(xb_aug[:, :13, :])) * pad_drop
+            fn_pos_aug = torch.clamp(xb_aug[:, :5, :], min=0.0) * 15.0
+            plm_pos_aug = torch.clamp(xb_aug[:, 5:8, :], min=0.0) * 30.0
+            tot_tac_aug = fn_pos_aug.sum(dim=1, keepdim=True) + plm_pos_aug.sum(dim=1, keepdim=True) + 1.5
+            xb_aug[:, 13:18, :] = fn_pos_aug / tot_tac_aug
+            xb_aug[:, 18:, :] = xb_aug[:, 18:, :] + 0.015 * torch.randn_like(xb_aug[:, 18:, :])
             pred = net(xb_aug)
             loss_vec = huber(pred / y_scale, yb / y_scale) * w_loss
             loss = loss_vec.mean()

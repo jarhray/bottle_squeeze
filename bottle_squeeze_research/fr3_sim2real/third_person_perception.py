@@ -283,14 +283,31 @@ class ThirdPersonBottleDetector:
                 continue
             idxs = np.asarray(comp_pts_idx, dtype=np.int32)
             p_sub = pts[idxs]
-            z_top_c = float(np.percentile(p_sub[:, 2], 98))
+            z_top_c = float(np.percentile(p_sub[:, 2], 96))
+            z_p85_h = float(np.percentile(p_sub[:, 2], 85)) - z_table_est
             h_c = max(0.01, z_top_c - z_table_est)
             wx = float(np.percentile(p_sub[:, 0], 96) - np.percentile(p_sub[:, 0], 4))
             wy = float(np.percentile(p_sub[:, 1], 96) - np.percentile(p_sub[:, 1], 4))
             w_c = max(wx, wy, 0.015)
+            # If a nearby tabletop clutter box merged with the 225 mm bottle (wide span >= 88 mm AND solid 85th-pct
+            # height >= 112 mm, completely immune to 2-4% flying pixels above a low clutter box!), split off clutter!
+            top_mask_c = p_sub[:, 2] >= (z_table_est + 0.105)
+            if w_c >= 0.088 and z_p85_h >= 0.112 and int(np.sum(top_mask_c)) >= 18:
+                core_xy = np.median(p_sub[top_mask_c, :2], axis=0)
+                keep_core = np.linalg.norm(p_sub[:, :2] - core_xy[None, :], axis=1) <= 0.048
+                if int(np.sum(keep_core)) >= 24:
+                    idxs = idxs[keep_core]
+                    p_sub = pts[idxs]
+                    z_top_c = float(np.percentile(p_sub[:, 2], 96))
+                    z_p85_h = float(np.percentile(p_sub[:, 2], 85)) - z_table_est
+                    h_c = max(0.01, z_top_c - z_table_est)
+                    wx = float(np.percentile(p_sub[:, 0], 96) - np.percentile(p_sub[:, 0], 4))
+                    wy = float(np.percentile(p_sub[:, 1], 96) - np.percentile(p_sub[:, 1], 4))
+                    w_c = max(wx, wy, 0.015)
             aspect = h_c / w_c
-            # Bottle prior: height ~0.225 m (0.14..0.28 m), width ~0.066 m (0.035..0.11 m), tall aspect > 1.6!
-            h_score = math.exp(-(((h_c - nom_height_m) / 0.065) ** 2))
+            # Bottle prior: height ~0.225 m (0.14..0.28 m), width ~0.066 m (0.035..0.11 m), tall aspect > 1.6,
+            # plus 85th-percentile height gate (z_p85_h >= 0.110 m) so flying pixels over a low clutter box NEVER fool h_c!
+            h_score = math.exp(-(((h_c - nom_height_m) / 0.065) ** 2)) * (1.0 if z_p85_h >= 0.110 else 0.08)
             w_score = math.exp(-(((w_c - 0.066) / 0.038) ** 2))
             aspect_score = 1.0 if aspect >= 1.65 else max(0.05, (aspect / 1.65) ** 3)
             cnt_score = min(1.0, len(idxs) / 140.0)
@@ -384,9 +401,9 @@ class ThirdPersonBottleDetector:
         z_top = float(np.percentile(pts_c[:, 2], 98.5))
         h_est = float(np.clip(z_top - z_bot, 0.14, 0.27))
 
-        # Select main cylindrical body band (18%..70% of height) for clean cylinder axis & radius estimation
-        z_mid_lo = z_bot + 0.18 * h_est
-        z_mid_hi = z_bot + 0.70 * h_est
+        # Select main cylindrical body band (34%..72% of height = 76..162 mm) so low clutter/glare never biases axis!
+        z_mid_lo = z_bot + 0.34 * h_est
+        z_mid_hi = z_bot + 0.72 * h_est
         body_mask = (pts_c[:, 2] >= z_mid_lo) & (pts_c[:, 2] <= z_mid_hi)
         pts_body = pts_c[body_mask] if np.sum(body_mask) >= 20 else pts_c
 

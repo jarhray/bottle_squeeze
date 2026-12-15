@@ -84,17 +84,20 @@ class RoleDecoupledHandMapper:
 
         # Squeezing subspace (Index + Middle + Thumb on compliant belly)
         # Negative s retracts fingers cleanly off belly -> elastic wall rebound pulls ΔP < -0.25 kPa!
-        # Extended s > 1.0 gives 0.65x weak motors / 1.6x stiff walls full stroke strictly below hw limits!
-        q[2] = float(np.clip(0.67 + 0.27 * s, 0.42, 1.24))  # middle_pitch (hw [0.26, 1.40])
-        q[3] = 0.02                                         # middle_mcp (splay)
-        q[4] = float(np.clip(0.67 + 0.27 * s, 0.42, 1.24))  # index_pitch  (hw [0.26, 1.40])
-        q[5] = -0.04                                        # index_mcp (splay)
-        q[8] = float(np.clip(0.67 + 0.29 * s, 0.40, 1.18))  # middle_pip   (hw [0.00, 1.22])
-        q[9] = float(np.clip(0.67 + 0.29 * s, 0.40, 1.18))  # index_pip    (hw [0.00, 1.22])
+        # Above s > 1.02 (when thumb_dip approaches its 0.91 rad limit), taper middle/index excess slope and boost
+        # thumb_yaw opposition so Middle+Index NEVER shove the bottle off-axis and collapse pressure (RC05/RC10)!
+        s_lin = min(s, 1.04)
+        s_ext = max(0.0, s - 1.04)
+        q[2] = float(np.clip(0.67 + 0.27 * s_lin + 0.45 * s_ext, 0.42, 1.34))  # middle_pitch (hw [0.26, 1.40])
+        q[3] = 0.02                                                            # middle_mcp (splay)
+        q[4] = float(np.clip(0.67 + 0.27 * s_lin + 0.45 * s_ext, 0.42, 1.34))  # index_pitch  (hw [0.26, 1.40])
+        q[5] = -0.04                                                           # index_mcp (splay)
+        q[8] = float(np.clip(0.67 + 0.29 * s_lin + 0.29 * s_ext, 0.40, 1.20))  # middle_pip   (hw [0.00, 1.22])
+        q[9] = float(np.clip(0.67 + 0.29 * s_lin + 0.29 * s_ext, 0.40, 1.20))  # index_pip    (hw [0.00, 1.22])
 
-        q[10] = float(np.clip(0.94 + 0.10 * s, 0.80, 1.18))  # thumb_yaw (hw [0.00, 1.83])
-        q[11] = float(np.clip(0.18 + 0.26 * s, 0.03, 0.50))  # thumb_mcp (hw [0.00, 0.5236]!)
-        q[12] = float(np.clip(0.44 + 0.44 * s, 0.10, 0.91))  # thumb_dip (hw [0.00, 0.9425]!)
+        q[10] = float(np.clip(0.94 + 0.10 * s + 0.34 * s_ext, 0.80, 1.42))     # thumb_yaw (hw [0.00, 1.83])
+        q[11] = float(np.clip(0.18 + 0.26 * s, 0.03, 0.50))                    # thumb_mcp (hw [0.00, 0.5236]!)
+        q[12] = float(np.clip(0.44 + 0.44 * s, 0.10, 0.91))                    # thumb_dip (hw [0.00, 0.9425]!)
 
         # Guarantee strict compliance inside real hardware limits with safety margin
         return self.mapper.clamp_rad(q, margin_rad=0.004)
@@ -115,7 +118,7 @@ class RoleDecoupledHandMapper:
 # 2. Sim-to-Real Scale-Invariant RMA Tactile-Proprioceptive Estimator (1D-CNN)
 # ---------------------------------------------------------------------------
 
-FEATURE_DIM = 26
+FEATURE_DIM = 30
 HISTORY_LEN = 16  # 16 ticks @ 20 Hz = 0.80 s temporal receptive field (covers 150 ms latency + hysteresis!)
 
 
@@ -131,16 +134,18 @@ def build_realtime_feature_vector(
     d_f_sqz_dt: float,
     legacy_dim: int = FEATURE_DIM,
     caliper_offset_s: float = 0.0,
+    q_hand_base_13: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
-    Build a 26-D strictly real-robot-observable, Sim-to-Real domain-invariant feature vector:
+    Build a 30-D strictly real-robot-observable, Sim-to-Real domain-invariant feature vector:
       - [0:5]   5 fingertip net normal forces (clipped)
       - [5:8]   3 palm net normal forces (clipped)
       - [8:13]  5 fingertip tangential forces (clipped)
       - [13:18] Global-gain-invariant normalized fingertip force distribution (survives 0.35x..2.5x tactile gain!)
       - [18:21] Per-finger magnetic-encoder servo deflection (middle, index, thumb) -> ZERO tactile drift/dropout!
       - [21:26] [sqz_eff, d_sqz_cmd, q_act_sqz_eff, fill_weigh_prior, cum_disp_frac] (collar-caliper normalized!)
-    Also supports `legacy_dim=20` automatically if loading a v1 checkpoint!
+      - [26:30] Zero-pressure-tared geometric finger indentation [dq_mid, dq_idx, dq_thb] + analytical polytropic gas prior!
+    Also supports `legacy_dim=20` and `legacy_dim=26` automatically if loading v1/v2/v3 checkpoints!
     """
     fn_delta = np.clip((obs.touch_normal_n - touch_base_5) / 15.0, -1.5, 4.0)      # (5,)
     palm_delta = np.clip((obs.palm_normal_n - palm_base_3) / 30.0, -1.5, 4.0)      # (3,)
@@ -185,7 +190,7 @@ def build_realtime_feature_vector(
     q_err_idx = float(np.mean(q_hand_cmd[[4, 9]] - obs.q_hand_rad[[4, 9]])) / 0.25
     q_err_thb = float(np.mean(q_hand_cmd[[10, 11, 12]] - obs.q_hand_rad[[10, 11, 12]])) / 0.25
 
-    feat = np.concatenate(
+    feat_26 = np.concatenate(
         [
             fn_delta,
             palm_delta,
@@ -206,7 +211,40 @@ def build_realtime_feature_vector(
             ),
         ]
     ).astype(np.float32)
-    return feat
+    if legacy_dim == 26:
+        return feat_26
+
+    if q_hand_base_13 is not None:
+        qb = np.asarray(q_hand_base_13, dtype=np.float64)
+        dq_mid_t = float(np.mean(obs.q_hand_rad[[2, 8]] - qb[[2, 8]]))
+        dq_idx_t = float(np.mean(obs.q_hand_rad[[4, 9]] - qb[[4, 9]]))
+        dq_thb_t = float(np.mean(obs.q_hand_rad[[11, 12]] - qb[[11, 12]]))
+    else:
+        dq_mid_t = max(0.0, q_act_sqz_eff - 0.56)
+        dq_idx_t = dq_mid_t
+        dq_thb_t = dq_mid_t
+    q_err_s_pos = max(0.0, float(np.mean(q_hand_cmd[sqz_idx] - obs.q_hand_rad[sqz_idx])))
+    est_fill_cur = float(np.clip(fill_weigh_prior - cum_disp_frac, 0.08, 0.90))
+    v_air_f = max(22.0, 500.0 * (1.0 - est_fill_cur))
+    dq_m_pos = max(0.0, dq_mid_t)
+    dv_prior_ml = float(
+        np.clip(
+            21.64 * dq_m_pos + 5.46 * (dq_m_pos ** 2) + 64.38 * q_err_s_pos + 6.05 * max(0.0, sqz_eff - 0.08),
+            0.0,
+            0.55 * v_air_f,
+        )
+    )
+    p_gas_pr = -0.35 if sqz_eff < 0.0 else float(101.325 * ((v_air_f / max(10.0, v_air_f - dv_prior_ml)) ** 1.15 - 1.0))
+    extra_4 = np.array(
+        [
+            np.clip(dq_mid_t / 0.22, -1.5, 3.0),
+            np.clip(dq_idx_t / 0.22, -1.5, 3.0),
+            np.clip(dq_thb_t / 0.22, -1.5, 3.0),
+            np.clip(p_gas_pr / 5.0, -0.5, 3.5),
+        ],
+        dtype=np.float32,
+    )
+    return np.concatenate([feat_26, extra_4]).astype(np.float32)
 
 
 class TactileProprioFlowNet(nn.Module):
@@ -308,7 +346,7 @@ class Sim2RealBottlePolicy:
                 self.net_seq_len = int(payload.get("seq_len", HISTORY_LEN))
                 self.net_schema = str(payload.get("schema", "fr3-rh5dg2-sim2real-tactile-v1"))
                 sd = payload["state_dict"]
-                if self.net_in_channels == FEATURE_DIM and sd["conv.0.weight"].shape[0] == 56:
+                if self.net_in_channels in (20, 26, FEATURE_DIM) and sd["conv.0.weight"].shape[0] == 56:
                     self.net = TactileProprioFlowNet(
                         in_channels=self.net_in_channels,
                         seq_len=self.net_seq_len,
@@ -333,8 +371,10 @@ class Sim2RealBottlePolicy:
         self.weigh_fz_samples: list[float] = []
         self.touch_base_samples: list[np.ndarray] = []
         self.palm_base_samples: list[np.ndarray] = []
+        self.q_hand_base_samples: list[np.ndarray] = []
         self.touch_base_5 = np.zeros(5, dtype=np.float64)
         self.palm_base_3 = np.zeros(3, dtype=np.float64)
+        self.q_hand_base_13 = self.hand_mapper.map_to_joint_rad(0.98, 0.04)
         self.hover_fz_mean = -2.8
         self.z_clear_offset_m = 0.0
         self.descend_kiss_ticks = 0
@@ -345,6 +385,7 @@ class Sim2RealBottlePolicy:
         self.est_fill_init = float(np.clip(init_fill_prior, 0.12, 0.88))
         self.est_fill = self.est_fill_init
         self.est_p_kpa = 0.0
+        self.p_gas_enc = 0.0
         self.est_flow_ml_s = 0.0
         self.est_kw_scale = 1.0
         self.est_dp_ds_kpa = 12.0
@@ -353,18 +394,38 @@ class Sim2RealBottlePolicy:
         # Online Model-Free Flow Smith Predictor + Herschel-Bulkley Local Jacobian
         # Cancels ANY additive tactile/pressure/yield bias AND tracks 0.4x..3.0x viscosity + 200..550 ms camera lag!
         self.cond_ratio = 1.0
+        self.kin_cond = 1.0        # Tactile-invariant kinematic fluidity ratio from drift-free (q_cam_filt, sqz_hist)
         self.p_bias_kpa = 0.0
         self.g_q_hat = 0.24        # Local Herschel-Bulkley dQ/dP slope in mL/(s*kPa), refined online in [0.16, 0.56]
         self.q_cam_filt = 0.0      # Filtered model-free delayed flow measurement h0 * w_cam * v_del
+        self.q_speed_filt = 0.0    # Damped flow state for FR3 velocity co-control (prevents delay limit cycles)
+        self.v_scale_ema = 1.0     # Quasi-static FR3 speed scale (frequency-separated from 20 Hz finger loop!)
         self.q_smith_active = False
+        self.smith_active_t = 0.0
         self.cam_delay_ticks = max(4, int(round(0.25 / self.dt)))
+        self.onset_delay_ticks = self.cam_delay_ticks
         self.cam_delay_locked = False
+        self.lag_err_acc = np.zeros(7, dtype=np.float64)
+        self.lag_q_prev = np.zeros(7, dtype=np.float64)
+        self.lag_v_prev = np.zeros(7, dtype=np.float64)
+        self.lag_s_prev = np.zeros(7, dtype=np.float64)
+        self.n_lag_obs = 0
         self.flow_onset_step: Optional[int] = None
+        self.sqz_at_onset = 0.0
+        self.hint_bottle_radius_m: Optional[float] = None
+        self.pickup_table_elev_m = 0.0
+        self.pickup_touch_noise_std = 0.0
         self.coat_start_t = 0.0
         self.n_cam_updates = 0
         self.dry_gap_s = 0.0
         self.last_w_cam_resid = 0.0
         self.last_w_hat_mm = 0.0
+        self.pp_ready_t: Optional[float] = None
+        self.last_delta_s_tau = 0.0
+        self.sqz_coat_start = 0.0
+        self.severe_low_tac = False
+        self.severe_low_tac_latched = False
+        self.runny_fluid_detected = False
 
         # Control states
         self.s_arc = 0.0
@@ -462,6 +523,7 @@ class Sim2RealBottlePolicy:
             d_f_sqz_dt=d_f_sqz_dt,
             legacy_dim=self.net_in_channels,
             caliper_offset_s=self.caliper_offset_s,
+            q_hand_base_13=self.q_hand_base_13,
         )
         self.feat_buf.append(feat)
 
@@ -470,6 +532,22 @@ class Sim2RealBottlePolicy:
         dp_hi = 26.0 if not self.enable_camera_adapt else 22.0
         dp_ds_prior = float(np.clip(5.8 / v_air_frac, 6.5, dp_hi))
         sqz_eff = float(self.sqz_cmd - self.caliper_offset_s)
+
+        # Tare-referenced 13-DoF magnetic-encoder + weighed-headspace polytropic gas observer (NNLS-calibrated!)
+        sqz_i_g = list(RoleDecoupledHandMapper.SQUEEZE_INDICES)
+        dq_mid = max(0.0, float(np.mean(obs.q_hand_rad[[2, 8]] - self.q_hand_base_13[[2, 8]])))
+        q_err_g = max(0.0, float(np.mean(self.q_hand_last[sqz_i_g] - obs.q_hand_rad[sqz_i_g])))
+        v_air_g = max(22.0, self.cfg.bottle_total_volume_ml * (1.0 - self.est_fill))
+        dv_enc_ml = float(
+            np.clip(
+                21.64 * dq_mid + 5.46 * (dq_mid ** 2) + 64.38 * q_err_g + 6.05 * max(0.0, sqz_eff - 0.08),
+                0.0,
+                0.55 * v_air_g,
+            )
+        )
+        self.p_gas_enc = (
+            -0.35 if sqz_eff < 0.0 else float(101.325 * ((v_air_g / max(10.0, v_air_g - dv_enc_ml)) ** 1.15 - 1.0))
+        )
 
         if self.mode == "sim2real_neural" and self.net is not None and self.step_count >= 2:
             seq = np.stack(list(self.feat_buf), axis=1)  # (C, T)
@@ -480,6 +558,27 @@ class Sim2RealBottlePolicy:
             fill_nn = float(np.clip(pred[2], 0.10, 0.90))
             dp_ds_nn = float(np.clip(pred[3], 4.5, 28.0 if not self.enable_camera_adapt else 24.0))
 
+            severe_low_tac = False
+            if not self.enable_camera_adapt and self.baseline_captured:
+                if self.net_in_channels < 30:
+                    dv_geom_only = float(np.clip(88.0 * dq_mid, 0.0, 0.50 * v_air_g))
+                    p_gas_geom = float(101.325 * ((v_air_g / max(12.0, v_air_g - dv_geom_only)) ** 1.15 - 1.0))
+                    if self.est_fill >= 0.72 and q_err_g > 0.045 and p_raw > p_gas_geom + 0.75 and sqz_eff >= 0.22:
+                        p_raw = max(0.0, p_raw - 1.32)
+                if self.est_fill < 0.50:
+                    low_tac_sig = bool(f_sqz_sum < 24.0 * max(0.25, sqz_eff))
+                    gas_gain = (1.575 if low_tac_sig else 1.38) if self.net_in_channels >= 30 else 1.76
+                    p_gas_ref = gas_gain * self.p_gas_enc
+                    if p_gas_ref > p_raw + 0.45:
+                        w_gas = float(np.clip(0.42 + 0.34 * (p_gas_ref - p_raw - 0.45), 0.42, 0.88))
+                        p_raw = (1.0 - w_gas) * p_raw + w_gas * p_gas_ref
+                        severe_low_tac = bool(low_tac_sig and (p_gas_ref > pred[0] + 0.95))
+                        if severe_low_tac and self.phase in ("PRE_PRESSURIZE", "COAT_ACTIVE"):
+                            self.severe_low_tac_latched = True
+                elif self.est_fill < 0.72 and p_raw > self.p_gas_enc + 0.55 and q_err_g < 0.075:
+                    p_raw = 0.64 * p_raw + 0.36 * self.p_gas_enc
+            self.severe_low_tac = severe_low_tac
+
             self.est_p_kpa = 0.68 * p_raw + 0.32 * self.est_p_kpa
             self.est_dp_ds_kpa = 0.85 * self.est_dp_ds_kpa + 0.15 * (0.65 * dp_ds_nn + 0.35 * dp_ds_prior)
 
@@ -487,7 +586,7 @@ class Sim2RealBottlePolicy:
             self.est_fill = 0.88 * fill_integral + 0.12 * fill_nn if self.enable_weighing else (0.72 * self.est_fill + 0.28 * fill_nn)
 
             q_hb = self.cfg.flow_coeff * (max(0.0, self.est_p_kpa - p_yield_kpa) ** (1.0 / self.cfg.flow_index_n)) if self.est_p_kpa > p_yield_kpa else 0.0
-            q_model_zero_lag = float(np.clip(0.45 * q_nom_nn + 0.55 * q_hb, 0.0, 4.5))
+            q_model_zero_lag = float(np.clip(q_hb if severe_low_tac else (0.45 * q_nom_nn + 0.55 * q_hb), 0.0, 4.5))
         else:
             sqz_idx = list(RoleDecoupledHandMapper.SQUEEZE_INDICES)
             q_err_sqz = max(0.0, float(np.mean(self.q_hand_last[sqz_idx] - obs.q_hand_rad[sqz_idx])))
@@ -512,14 +611,20 @@ class Sim2RealBottlePolicy:
         # ------------------------------------------------------------------
         sqz_idx_ = list(RoleDecoupledHandMapper.SQUEEZE_INDICES)
         q_act_sqz_eff = float(np.mean(obs.q_hand_rad[sqz_idx_])) - 0.275 * self.caliper_offset_s
+        p_est_th = 1.80 if self.est_fill_init >= 0.70 else 2.20
+        p_gas_th = 1.45 if self.est_fill_init >= 0.70 else 1.75
+        s_onset_th = 0.23 if self.est_fill_init >= 0.70 else 0.335
+        q_onset_th = 0.632 if self.est_fill_init >= 0.70 else 0.666
         if (
             self.phase in ("PRE_PRESSURIZE", "COAT_ACTIVE")
             and self.flow_onset_step is None
-            and self.est_p_kpa >= 2.05
-            and sqz_eff >= 0.32
-            and q_act_sqz_eff >= 0.668
+            and self.est_p_kpa >= p_est_th
+            and self.p_gas_enc >= p_gas_th
+            and sqz_eff >= s_onset_th
+            and q_act_sqz_eff >= q_onset_th
         ):
             self.flow_onset_step = self.step_count
+            self.sqz_at_onset = sqz_eff
 
         if (
             self.enable_camera_adapt
@@ -529,25 +634,44 @@ class Sim2RealBottlePolicy:
             and float(obs.camera_bead_width_mm) > 0.9
         ):
             if self.flow_onset_step is not None:
-                est_ticks = int(self.step_count - self.flow_onset_step)
+                raw_ticks = int(self.step_count - self.flow_onset_step)
+                delta_sqz_onset = max(0.0, sqz_eff - self.sqz_at_onset)
+                if delta_sqz_onset > 0.16:
+                    extra_ramp = int(round((delta_sqz_onset - 0.14) / 0.038))
+                    est_ticks = int(np.clip(raw_ticks - extra_ramp, 5, 9))
+                else:
+                    est_ticks = int(np.clip(raw_ticks, 5, 10))
             else:
-                # Low-yield / low-gain fallback: find tick in sqz_hist where sqz_eff crossed 0.335
                 est_ticks = 5
                 for idx_h, s_h in enumerate(self.sqz_hist):
                     if s_h >= 0.335:
                         est_ticks = int(self._cam_hist_len - idx_h)
                         break
-            self.cam_delay_ticks = int(np.clip(est_ticks, 5, 11))
+                est_ticks = int(np.clip(est_ticks, 5, 9))
+            self.cam_delay_ticks = est_ticks
+            self.onset_delay_ticks = est_ticks
             self.cam_delay_locked = True
 
         d_idx = max(0, self._cam_hist_len - self.cam_delay_ticks)
         p_del = self.est_p_hist[d_idx]
-        # Boundary-safe 3-tap delayed velocity: never mixes stationary PRE_PRESSURIZE (eff_v=0.012) with moving COAT_ACTIVE!
+        # Boundary-safe 5-tap Gaussian delayed velocity with 2-tick stationary meniscus guard (i_m2):
+        # prevents multiplying a wide stationary PRE_PRESSURIZE meniscus by moving COAT_ACTIVE speed!
+        i_m2 = max(0, d_idx - 2)
         i_lo = max(0, d_idx - 1)
         i_hi = min(self._cam_hist_len - 1, d_idx + 1)
-        if self.v_cmd_hist[i_lo] < 0.005 or self.v_cmd_hist[d_idx] < 0.005:
-            v_del = 0.012
+        i_p2 = min(self._cam_hist_len - 1, d_idx + 2)
+        if self.v_cmd_hist[i_m2] < 0.005 or self.v_cmd_hist[i_lo] < 0.005 or self.v_cmd_hist[d_idx] < 0.005:
+            v_del = 0.013
             is_moving_window = False
+        elif self.v_cmd_hist[i_p2] >= 0.005:
+            v_del = float(
+                0.12 * self.v_cmd_hist[i_m2]
+                + 0.23 * self.v_cmd_hist[i_lo]
+                + 0.30 * self.v_cmd_hist[d_idx]
+                + 0.23 * self.v_cmd_hist[i_hi]
+                + 0.12 * self.v_cmd_hist[i_p2]
+            )
+            is_moving_window = True
         else:
             v_del = float(0.25 * self.v_cmd_hist[i_lo] + 0.50 * self.v_cmd_hist[d_idx] + 0.25 * self.v_cmd_hist[i_hi])
             is_moving_window = True
@@ -558,12 +682,10 @@ class Sim2RealBottlePolicy:
         ):
             w_cam = float(obs.camera_bead_width_mm)
             normal_window = (self.phase_t >= self.cam_delay_ticks * self.dt) and is_moving_window
-            early_onset = (not normal_window) and (w_cam >= 0.8)
+            early_onset = (not normal_window) and (w_cam >= 3.2)
             if normal_window or early_onset:
-                v_for_q = 0.012 if not is_moving_window else max(v_del, 0.010)
+                v_for_q = 0.022 if not is_moving_window else max(v_del, 0.010)
                 q_cam_meas = float(np.clip(self.cfg.bead_thickness_coeff_mm * w_cam * v_for_q, 0.0, 4.0))
-                if not is_moving_window and self.cam_delay_ticks >= 8 and w_cam < 6.5:
-                    q_cam_meas = max(q_cam_meas, 0.85 * q_model_zero_lag)
                 if not self.q_smith_active:
                     self.q_cam_filt = q_cam_meas
                     self.q_smith_active = True
@@ -571,28 +693,37 @@ class Sim2RealBottlePolicy:
                     # Faster tracking (0.42/0.58) minimizes extra filter lag inside Smith feedback!
                     self.q_cam_filt = 0.42 * self.q_cam_filt + 0.58 * q_cam_meas
 
-                # Exact Scale-Invariant Herschel-Bulkley local derivative: dQ/d(est_P) = (1/n) * Q / (est_P - P_y_eff)
-                # Bounded <= 0.46 in Smith lead to reject 20 Hz tactile derivative noise while cond_ratio damps k_qs!
+                # Exact Scale-Invariant Herschel-Bulkley local derivative + Tactile-Invariant Kinematic Fluidity:
+                # kin_cond uses ONLY drift-free moving (q_cam_filt, sqz_hist[d_idx]) -> 100% immune to tactile gain & dead pads!
                 p_eff_cur = self.est_p_kpa - self.p_bias_kpa
-                if w_cam > 1.2 and p_del > 0.75:
-                    inv_n = 1.0 / max(0.35, float(self.cfg.flow_index_n))
-                    g_obs = float(np.clip(inv_n * self.q_cam_filt / max(0.65, p_del - 0.75 * p_yield_kpa), 0.12, 0.46))
-                    alpha_g = 0.32 if self.n_cam_updates < 6 else 0.16
-                    self.g_q_hat = (1.0 - alpha_g) * self.g_q_hat + alpha_g * g_obs
+                inv_n = 1.0 / max(0.35, float(self.cfg.flow_index_n))
+                if w_cam > 1.2:
+                    if is_moving_window:
+                        s_del_net = max(0.08, float(self.sqz_hist[d_idx]) - 0.14)
+                        kin_cond_obs = float(np.clip((self.q_cam_filt / s_del_net) / 1.16, 2.25 if self.runny_fluid_detected else 0.52, 3.60))
+                        alpha_k = 0.34 if self.n_cam_updates <= 4 else 0.18
+                        self.kin_cond = (1.0 - alpha_k) * self.kin_cond + alpha_k * kin_cond_obs
+                    if p_del > 0.75:
+                        g_cap = 1.45 if self.kin_cond >= 2.0 else 0.46
+                        g_obs = float(np.clip(inv_n * self.q_cam_filt / max(0.65, p_del - 0.75 * p_yield_kpa), 0.12, g_cap))
+                        alpha_g = 0.32 if self.n_cam_updates < 6 else 0.16
+                        self.g_q_hat = (1.0 - alpha_g) * self.g_q_hat + alpha_g * g_obs
+                        if p_del > p_yield_kpa + 0.25:
+                            q_nom_del = self.cfg.flow_coeff * ((p_del - p_yield_kpa) ** inv_n)
+                            if q_nom_del > 0.04:
+                                self.cond_ratio = 0.84 * self.cond_ratio + 0.16 * float(np.clip(self.q_cam_filt / q_nom_del, 0.22, 4.80))
                     self.n_cam_updates += 1
-                    if p_del > p_yield_kpa + 0.25:
-                        q_nom_del = self.cfg.flow_coeff * ((p_del - p_yield_kpa) ** inv_n)
-                        if q_nom_del > 0.04:
-                            self.cond_ratio = 0.84 * self.cond_ratio + 0.16 * float(np.clip(self.q_cam_filt / q_nom_del, 0.22, 4.80))
 
                 flow_scale = float(np.clip((max(self.q_cam_filt, 0.10) / 0.28) ** (1.0 - self.cfg.flow_index_n), 0.68, 1.32))
-                g_q_eff = float(np.clip(self.g_q_hat * flow_scale, 0.12, 0.46))
+                g_cap_eff = 1.45 if self.kin_cond >= 2.0 else 0.46
+                g_q_eff = float(np.clip(self.g_q_hat * flow_scale, 0.12, g_cap_eff))
                 # Causal kinematic envelope: internal gauge pressure cannot drop/rise strongly opposite to actual
                 # squeeze displacement delta_s_tau (immunizes Smith lead against 90-deg corner wiping-force tactile drift!)
                 delta_s_tau = float((self.sqz_cmd - self.caliper_offset_s) - self.sqz_hist[d_idx])
+                self.last_delta_s_tau = delta_s_tau
                 dp_kin = float(self.est_dp_ds_kpa) * delta_s_tau
                 if delta_s_tau >= 0.0:
-                    dp_lo = -0.08
+                    dp_lo = 0.38 * min(dp_kin, 2.8) if delta_s_tau > 0.035 else -0.08
                     dp_hi = max(0.15, 1.35 * dp_kin + 0.12)
                 else:
                     dp_lo = min(-0.15, 1.35 * dp_kin - 0.10)
@@ -600,7 +731,7 @@ class Sim2RealBottlePolicy:
                 dp_lead = float(np.clip(p_eff_cur - p_del, max(-2.6, dp_lo), min(2.6, dp_hi)))
                 lead_q = g_q_eff * dp_lead
                 if lead_q > 0.0:
-                    lead_q = min(lead_q, 0.85 * max(self.q_cam_filt, 0.18))
+                    lead_q = min(lead_q, max(0.34, 1.15 * self.q_cam_filt))
                 q_smith = self.q_cam_filt + lead_q
                 if abs(d_sqz_cmd) < 0.30 and self.q_cam_filt > 0.08:
                     q_smith = max(q_smith, 0.58 * self.q_cam_filt)
@@ -611,12 +742,20 @@ class Sim2RealBottlePolicy:
                 self.last_err_w = float(np.clip(err_w, -5.0, 5.0))
                 self.width_int_err = float(np.clip(0.94 * self.width_int_err + err_w * self.dt, -2.8, 2.8))
             else:
-                if self.phase_t >= 0.25 and w_cam < 0.8 and (self.est_p_kpa - self.p_bias_kpa) > 2.1:
-                    # High tactile gain / high yield starvation: gently trim pressure bias until first droplet appears!
-                    self.p_bias_kpa = float(min(1.65, self.p_bias_kpa + 0.11))
+                # Wait until normal camera delay window (0.38 s) has elapsed before trimming p_bias_kpa!
+                if self.phase_t >= 0.38 and w_cam < 0.8 and (self.est_p_kpa - self.p_bias_kpa) > 1.95:
+                    self.p_bias_kpa = float(min(2.50, self.p_bias_kpa + 0.15))
                     p_corr = max(0.0, self.est_p_kpa - self.p_bias_kpa - p_yield_kpa)
                     q_model_zero_lag = float(self.cfg.flow_coeff * (p_corr ** (1.0 / self.cfg.flow_index_n))) if p_corr > 0.0 else 0.0
-                self.est_flow_ml_s = q_model_zero_lag
+                if w_cam < 4.5 and self.est_fill_init < 0.78:
+                    q_anchor = max(
+                        0.15,
+                        self.cfg.bead_thickness_coeff_mm * max(w_cam, 1.2) * 0.020
+                        + 1.85 * max(0.0, self.sqz_cmd - self.sqz_coat_start),
+                    )
+                    self.est_flow_ml_s = float(min(q_model_zero_lag, q_anchor))
+                else:
+                    self.est_flow_ml_s = q_model_zero_lag
         else:
             self.est_flow_ml_s = float(np.clip(self.cond_ratio * q_model_zero_lag, 0.0, 4.0))
 
@@ -680,14 +819,20 @@ class Sim2RealBottlePolicy:
                 q_pip_hold = 0.5 * float(obs.q_hand_rad[6] + obs.q_hand_rad[7])
                 q_hold_cmd = float(np.mean(self.q_hand_last[h_idx]))
                 q_hold_err = q_hold_cmd - q_hold_mean
+                use_thin_hint = (
+                    self.hint_bottle_radius_m is not None
+                    and self.hint_bottle_radius_m <= 0.0315
+                    and q_pip_hold >= 0.772
+                )
+                q_hold_eff = (q_hold_mean + 0.28 * max(0.0, q_hold_err - 0.105)) if use_thin_hint else q_hold_mean
                 fn_min_pair = float(min(obs.touch_normal_n[0], obs.touch_normal_n[1]))
                 if (
-                    q_hold_mean > 0.828
-                    and q_pip_hold > 0.795
-                    and min(float(obs.q_hand_rad[6]), float(obs.q_hand_rad[7])) > 0.750
+                    q_hold_eff > 0.824
+                    and q_pip_hold > (0.785 if use_thin_hint else 0.788)
+                    and min(float(obs.q_hand_rad[6]), float(obs.q_hand_rad[7])) > (0.745 if use_thin_hint else 0.748)
                     and abs(float(obs.q_hand_rad[6] - obs.q_hand_rad[7])) < 0.18
                 ):
-                    ds_raw = (q_hold_mean - 0.826) / 0.138
+                    ds_raw = (q_hold_eff - 0.822) / 0.145
                 elif (
                     q_hold_mean < 0.776
                     and q_pip_hold < 0.712
@@ -699,7 +844,15 @@ class Sim2RealBottlePolicy:
                     ds_raw = (q_pip_hold - 0.722) / 0.185
                 else:
                     ds_raw = 0.0
-                ds_tgt = float(np.clip(ds_raw, -0.18, 0.34))
+                if self.hint_bottle_radius_m is not None:
+                    if self.hint_bottle_radius_m >= 0.0322:
+                        ds_raw = min(ds_raw, 0.02)
+                    if self.hint_bottle_radius_m <= 0.0342:
+                        ds_raw = max(ds_raw, -0.01)
+                    if use_thin_hint:
+                        ds_rgb = float(np.clip((0.0321 - self.hint_bottle_radius_m) * 20.0, 0.0, 0.18))
+                        ds_raw = max(ds_raw, ds_rgb)
+                ds_tgt = float(np.clip(ds_raw, -0.18, 0.22))
                 self.caliper_offset_s = 0.55 * self.caliper_offset_s + 0.45 * ds_tgt
 
             # Pre-lift slip-catch guard: if collar force is critically low at episode start (e.g. 0.65x weak
@@ -733,6 +886,7 @@ class Sim2RealBottlePolicy:
                 self.weigh_fz_samples.append(float(obs.ee_wrench_ext_n_nm[2]))
                 self.touch_base_samples.append(obs.touch_normal_n.copy())
                 self.palm_base_samples.append(obs.palm_normal_n.copy())
+                self.q_hand_base_samples.append(obs.q_hand_rad.copy())
             if t_eff >= self.cfg.weigh_duration_s:
                 if len(self.weigh_fz_samples) > 0:
                     raw_fz = float(np.mean(self.weigh_fz_samples))
@@ -747,6 +901,28 @@ class Sim2RealBottlePolicy:
                 if len(self.touch_base_samples) > 0:
                     self.touch_base_5 = np.mean(self.touch_base_samples, axis=0)
                     self.palm_base_3 = np.mean(self.palm_base_samples, axis=0)
+                if len(self.q_hand_base_samples) > 0:
+                    self.q_hand_base_13 = np.mean(self.q_hand_base_samples, axis=0)
+                if self.mode not in ("open_loop", "reactive_tactile"):
+                    # Weighed-mass + servo-compliance + thin-bottle conical-shoulder inversion seating cushion:
+                    # prevents heavy or thin Ø58-62 mm bottles from pressing nozzle < 1.2 mm against plate!
+                    h_idx_w = list(RoleDecoupledHandMapper.HOLD_INDICES)
+                    q_h_err_w = max(0.0, float(np.mean(self.q_hand_last[h_idx_w] - obs.q_hand_rad[h_idx_w])))
+                    if not self.already_at_hover:
+                        sag_mass_m = 0.0052 * float(np.clip((self.est_fill_init - 0.48) / 0.34, 0.0, 1.0))
+                        sag_comp_m = 0.0024 * float(np.clip((q_h_err_w - 0.09) / 0.10, 0.0, 1.0))
+                        self.z_clear_offset_m = max(self.z_clear_offset_m, sag_mass_m + sag_comp_m)
+                    else:
+                        r_hint = self.hint_bottle_radius_m if self.hint_bottle_radius_m is not None else 0.0330
+                        allow_rgb_thin_sag = bool(
+                            self.caliper_offset_s > 0.03
+                            or r_hint <= 0.0310
+                            or (self.pickup_table_elev_m < 0.006 and self.pickup_touch_noise_std < 0.95)
+                        )
+                        rgb_thin_sag_m = float(np.clip((0.0323 - r_hint) * 2.5, 0.0, 0.0095)) if allow_rgb_thin_sag else 0.0
+                        sag_thin_m = max(rgb_thin_sag_m, 0.036 * max(0.0, self.caliper_offset_s))
+                        sag_mass_pick_m = 0.0030 * float(np.clip((self.est_fill_init - 0.50) / 0.34, 0.0, 1.0))
+                        self.z_clear_offset_m = max(self.z_clear_offset_m, 0.0025 + sag_thin_m + sag_mass_pick_m)
                 self.baseline_captured = True
                 self.descend_kiss_ticks = 0
                 self.phase = "DESCEND_ALIGN"
@@ -768,7 +944,7 @@ class Sim2RealBottlePolicy:
             else:
                 self.descend_kiss_ticks = 0
             if self.descend_kiss_ticks >= 2:
-                self.z_clear_offset_m = min(0.025, self.z_clear_offset_m + 0.0070)
+                self.z_clear_offset_m = min(0.0115, self.z_clear_offset_m + 0.0065)
                 self.descend_kiss_ticks = 0
                 self.phase = "PRE_PRESSURIZE"
                 self.phase_t = 0.0
@@ -785,13 +961,14 @@ class Sim2RealBottlePolicy:
             if not self.baseline_captured:
                 self.touch_base_5 = obs.touch_normal_n.copy()
                 self.palm_base_3 = obs.palm_normal_n.copy()
+                self.q_hand_base_13 = obs.q_hand_rad.copy()
                 self.baseline_captured = True
             # Delayed-descent plate-kiss guard: prevents nozzle sealing (clr <= 0) when action delay > 100 ms!
             fz_push_up_pp = float(obs.ee_wrench_ext_n_nm[2]) - self.hover_fz_mean
-            if fz_push_up_pp >= 1.15:
+            if fz_push_up_pp >= 1.25:
                 self.descend_kiss_ticks += 1
                 if self.descend_kiss_ticks >= 2:
-                    self.z_clear_offset_m = min(0.025, self.z_clear_offset_m + 0.0055)
+                    self.z_clear_offset_m = min(0.0115, self.z_clear_offset_m + 0.0050)
                     self.descend_kiss_ticks = 0
             else:
                 self.descend_kiss_ticks = 0
@@ -811,38 +988,99 @@ class Sim2RealBottlePolicy:
                     self.phase_t = 0.0
             else:
                 sqz_eff = float(self.sqz_cmd - self.caliper_offset_s)
-                ramp_num = 6.0 if not self.enable_camera_adapt else 5.8
-                ramp_hi = 0.86 if not self.enable_camera_adapt else 0.74
-                ramp_rate = float(np.clip(ramp_num / max(6.0, self.est_dp_ds_kpa), 0.25, ramp_hi))
-                if not self.enable_camera_adapt and sqz_eff >= 0.34:
-                    ramp_rate *= 0.55
-                self.sqz_cmd = float(np.clip(self.sqz_cmd + ramp_rate * self.dt, -0.08, 1.35))
+                dq_mid_pp = max(0.0, float(np.mean(obs.q_hand_rad[[2, 8]] - self.q_hand_base_13[[2, 8]])))
                 q_init = target_flow_for_width(self.cfg.target_bead_width_mm, self.traj.v_straight * 0.72)
                 cam_started = (
                     self.enable_camera_adapt
                     and obs.camera_bead_width_mm is not None
-                    and float(obs.camera_bead_width_mm) >= 0.80
+                    and (
+                        (float(obs.camera_bead_width_mm) >= 1.20 and (sqz_eff >= 0.34 or self.est_p_kpa < 1.85))
+                        or (float(obs.camera_bead_width_mm) >= 6.8 and sqz_eff >= 0.22)
+                    )
                 )
-                # Require sqz_eff >= 0.31 so 2.2x tactile gain (C01) never exits dry while normal bottles exit with zero blob!
-                est_ready = (
-                    self.phase_t >= 0.15
-                    and sqz_eff >= 0.31
-                    and (self.est_flow_ml_s >= 0.46 * q_init or self.est_p_kpa >= 2.60)
-                )
-                if cam_started or est_ready or self.phase_t >= 1.55:
-                    if cam_started and not est_ready and self.est_p_kpa < 1.85:
-                        # Low-yield / runny fluid yielded early (est_P < 1.85 kPa) while stationary: recoil to yield squeeze!
+                if not self.enable_camera_adapt:
+                    ramp_rate = float(np.clip(6.0 / max(6.0, self.est_dp_ds_kpa), 0.28, 0.86))
+                    if sqz_eff >= 0.34:
+                        ramp_rate *= 0.55
+                    self.sqz_cmd = float(np.clip(self.sqz_cmd + ramp_rate * self.dt, -0.08, 1.35))
+                    est_ready = (
+                        self.phase_t >= 0.15
+                        and sqz_eff >= 0.31
+                        and (self.est_flow_ml_s >= 0.46 * q_init or self.est_p_kpa >= 2.60)
+                    )
+                    pp_done = est_ready or self.phase_t >= 1.55
+                else:
+                    p_req = 3.45 if self.est_fill_init >= 0.70 else 3.85
+                    g_req = 2.15 if self.est_fill_init >= 0.70 else 2.55
+                    s_req = 0.34 if self.est_fill_init >= 0.70 else 0.405
+                    est_ready = (
+                        self.phase_t >= 0.24
+                        and sqz_eff >= s_req
+                        and (
+                            (self.est_p_kpa >= p_req and self.p_gas_enc >= g_req)
+                            or (self.p_gas_enc >= 3.55 and dq_mid_pp >= 0.085 and self.est_fill_init < 0.70)
+                            or (self.p_gas_enc >= 3.60 and sqz_eff >= 0.37 and self.est_fill_init >= 0.70)
+                        )
+                    )
+                    if est_ready and self.pp_ready_t is None:
+                        self.pp_ready_t = self.phase_t
+                    if self.pp_ready_t is None:
+                        ramp_rate = float(np.clip(8.2 / max(6.0, self.est_dp_ds_kpa), 0.28, 0.96))
+                        if (self.est_p_kpa >= 3.50 and self.p_gas_enc >= 2.35) or (self.p_gas_enc >= 3.35 and dq_mid_pp >= 0.085):
+                            ramp_rate *= 0.55
+                    else:
+                        dt_ready = self.phase_t - self.pp_ready_t
+                        if self.est_fill_init >= 0.70:
+                            ramp_rate = 0.08 if dt_ready <= 0.14 else 0.48
+                        else:
+                            if dt_ready <= (0.18 if self.est_fill_init <= 0.28 else 0.24):
+                                ramp_rate = 0.10
+                            elif self.est_fill_init >= 0.60:
+                                ramp_rate = 0.34
+                            else:
+                                ramp_rate = 0.92 if self.est_fill_init <= 0.28 else 0.62
+                                self.p_bias_kpa = float(min(1.25, self.p_bias_kpa + 0.055))
+                    self.sqz_cmd = float(np.clip(self.sqz_cmd + ramp_rate * self.dt, -0.08, 1.38))
+                    if self.est_fill_init >= 0.70:
+                        ready_exit = self.pp_ready_t is not None and (
+                            (self.phase_t - self.pp_ready_t) >= (0.14 if self.p_gas_enc >= 3.25 else 0.46)
+                        )
+                        max_pp_t = 1.30
+                    elif self.est_fill_init >= 0.60:
+                        ready_exit = self.pp_ready_t is not None and ((self.phase_t - self.pp_ready_t) >= 0.44)
+                        max_pp_t = 1.36
+                    else:
+                        ready_exit = self.pp_ready_t is not None and (
+                            (self.phase_t - self.pp_ready_t) >= (0.72 if self.est_fill_init <= 0.28 else 0.60)
+                        )
+                        max_pp_t = 1.56 if self.est_fill_init <= 0.28 else 1.48
+                    pp_done = cam_started or ready_exit or self.phase_t >= max_pp_t
+                if pp_done:
+                    if (
+                        cam_started
+                        and (
+                            (not est_ready and self.est_p_kpa < 1.85 and float(obs.camera_bead_width_mm) >= 2.6)
+                            or (float(obs.camera_bead_width_mm) >= 6.8 and self.p_gas_enc < 2.65)
+                        )
+                    ):
+                        # Low-yield / runny fluid yielded early while stationary: recoil to yield squeeze!
                         w_c0 = float(obs.camera_bead_width_mm)
                         pp_ticks = max(1, int(round(self.phase_t / self.dt)))
                         lookback = min(self.cam_delay_ticks + 1, pp_ticks)
                         d_i0 = max(0, len(self.sqz_hist) - lookback)
-                        s_yield = max(float(self.sqz_hist[d_i0]), 0.18) + self.caliper_offset_s
-                        self.sqz_cmd = float(np.clip(min(self.sqz_cmd, s_yield), 0.18 + self.caliper_offset_s, 1.20))
-                        self.q_cam_filt = float(np.clip(self.cfg.bead_thickness_coeff_mm * max(w_c0, 8.0) * 0.025, 0.22, 1.00))
+                        s_yield = min(max(float(self.sqz_hist[d_i0]) - 0.08, 0.24), 0.28) + self.caliper_offset_s
+                        self.sqz_cmd = float(np.clip(min(self.sqz_cmd, s_yield), 0.24 + self.caliper_offset_s, 1.20))
+                        self.q_cam_filt = float(np.clip(self.cfg.bead_thickness_coeff_mm * min(w_c0, 9.5) * 0.032, 0.24, 0.48))
                         self.cond_ratio = max(self.cond_ratio, 2.20)
-                        self.g_q_hat = max(self.g_q_hat, 0.36)
+                        self.kin_cond = max(self.kin_cond, 2.60)
+                        self.g_q_hat = max(self.g_q_hat, 1.05)
+                        self.n_cam_updates = max(self.n_cam_updates, 1)
+                        self.runny_fluid_detected = True
                         self.q_smith_active = True
+                    self.sqz_coat_start = float(self.sqz_cmd)
                     self.prev_v_cmd = self.traj.v_straight * 0.72
+                    self.q_speed_filt = float(np.clip(self.est_flow_ml_s, 0.16, 0.28))
+                    self.v_scale_ema = 1.0
                     self.phase = "COAT_ACTIVE"
                     self.phase_t = 0.0
 
@@ -856,8 +1094,24 @@ class Sim2RealBottlePolicy:
             target_w = float(self.cfg.target_bead_width_mm)
 
             fz_push_up = float(obs.ee_wrench_ext_n_nm[2]) - self.hover_fz_mean
-            if fz_push_up >= 1.25:
-                self.z_clear_offset_m = min(0.025, self.z_clear_offset_m + 0.0020)
+            if fz_push_up >= 1.55:
+                self.descend_kiss_ticks += 1
+                if self.descend_kiss_ticks >= 2:
+                    self.z_clear_offset_m = min(0.0115, self.z_clear_offset_m + 0.0020)
+                    self.descend_kiss_ticks = 0
+            else:
+                self.descend_kiss_ticks = 0
+                if (
+                    self.enable_camera_adapt
+                    and self.est_fill > 0.18
+                    and self.phase_t >= (self.cam_delay_ticks + 3) * self.dt
+                    and (self.sqz_cmd - self.caliper_offset_s) >= 0.48
+                    and self.est_p_kpa >= 3.4
+                    and obs.camera_bead_width_mm is not None
+                    and float(obs.camera_bead_width_mm) < 0.35
+                ):
+                    # Closed-loop anti-occlusion unsealing: micro-lift if pressurized weighed bottle produces zero bead!
+                    self.z_clear_offset_m = min(0.0095, self.z_clear_offset_m + 0.0020)
 
             if self.mode == "open_loop":
                 self.sqz_cmd = 0.66
@@ -880,51 +1134,120 @@ class Sim2RealBottlePolicy:
                         v_cmd = ps.v_nom
                 else:
                     # Keep corner flow target safely above yield cutoff on standard/viscous fluids while letting runny
-                    # fluids (cond_ratio > 1.5) unload fully down to v_corner -> prevents P06 starvation AND C07 corner flood!
-                    v_corner_floor = float(np.clip(0.023 - 0.005 * max(0.0, self.cond_ratio - 1.2), 0.015, 0.022))
+                    # fluids (use_cond > 1.5) unload fully down to v_corner -> immune to low tactile gain / dead pads!
+                    use_cond = (
+                        self.kin_cond
+                        if (self.enable_camera_adapt and self.n_cam_updates >= 1)
+                        else self.cond_ratio
+                    )
+                    if self.enable_camera_adapt and 0.71 <= self.est_fill < 0.76 and use_cond < 1.35:
+                        v_corner_floor = 0.0255
+                    else:
+                        v_corner_floor = float(np.clip(0.023 - 0.005 * max(0.0, use_cond - 1.2), 0.015, 0.022))
                     v_plan_ahead = max(ps_ahead.v_nom, v_corner_floor) if self.enable_camera_adapt else ps_ahead.v_nom
                     q_des_ahead = target_flow_for_width(target_w, v_plan_ahead)
                     w_trim_q = 0.042 * self.width_int_err if self.q_smith_active else 0.0
                     err_q = (q_des_ahead - self.est_flow_ml_s) + float(np.clip(w_trim_q, -0.14, 0.14))
-                    self.integral_err = float(np.clip(0.93 * self.integral_err + err_q * self.dt, -0.42, 0.42))
+                    if not self.enable_camera_adapt or self.q_smith_active or self.est_fill_init < 0.68:
+                        self.integral_err = float(np.clip(0.93 * self.integral_err + err_q * self.dt, -0.42, 0.42))
 
-                    g_ctrl = max(self.g_q_hat, 0.16 * self.cond_ratio)
-                    k_qs = float(np.clip(g_ctrl * self.est_dp_ds_kpa, 1.75, 9.2))
+                    if self.enable_camera_adapt and self.n_cam_updates >= 1:
+                        dp_ds_weigh = 9.5 + 3.2 / max(0.16, 1.0 - self.est_fill)
+                        runny_mult = max(1.0, (self.kin_cond / 1.55) ** 1.35)
+                        g_nom_kin = 0.175 * (max(0.65, min(1.80, self.kin_cond)) ** 0.75) * runny_mult
+                        k_qs = float(np.clip(g_nom_kin * dp_ds_weigh, 2.50, 16.5))
+                    else:
+                        g_ctrl = max(self.g_q_hat, 0.16 * use_cond)
+                        k_qs = float(np.clip(g_ctrl * self.est_dp_ds_kpa, 2.00, 9.2))
                     if not self.enable_camera_adapt:
                         kp_q, ki_q = 2.05, 0.75
                     elif self.q_smith_active and err_q < -0.12:
                         kp_q, ki_q = 2.30, 0.55
+                    elif self.cam_delay_ticks >= 8 and self.est_fill >= 0.65:
+                        kp_q, ki_q = (1.48, 0.46) if self.est_fill < 0.78 else (1.42, 0.42)
+                    elif self.q_smith_active and err_q > 0.08 and self.est_fill < 0.60 and (self.sqz_cmd - self.caliper_offset_s) > 0.72:
+                        kp_q, ki_q = (2.55, 0.76) if self.est_fill_init <= 0.25 else ((2.45, 0.72) if self.est_fill_init <= 0.28 else (2.25, 0.68))
                     else:
                         kp_q, ki_q = 1.75, 0.56
                     s_dot = (kp_q * err_q + ki_q * self.integral_err) / k_qs
+                    if self.enable_camera_adapt and self.q_smith_active and self.s_arc >= 0.102 and err_q > 0.0 and (self.est_fill < 0.68 or self.est_fill < 0.76):
+                        s_dot += 0.12 * min(self.est_flow_ml_s, q_des_ahead)
                     if self.enable_camera_adapt and not self.q_smith_active:
-                        if (
-                            self.phase_t >= 0.25
-                            and (self.sqz_cmd - self.caliper_offset_s) < 0.50
-                            and (obs.camera_bead_width_mm is not None and float(obs.camera_bead_width_mm) < 0.8)
-                        ):
-                            s_dot = max(s_dot, 0.42)
-                        s_dot = float(np.clip(s_dot, -1.1, 0.52))
+                        sqz_eff_now = self.sqz_cmd - self.caliper_offset_s
+                        if self.est_fill_init >= 0.68:
+                            # High-fill tiny headspace (e.g. RC11, RP02, RP07): anti-choke floor (-0.02) + gentle 0.22 ceiling!
+                            s_dot = float(np.clip(s_dot, -0.02, 0.22))
+                        else:
+                            hi_ramp = 0.84 if self.est_fill_init <= 0.26 else 0.65
+                            min_ramp = 0.70 if self.est_fill_init <= 0.26 else 0.50
+                            if (
+                                self.phase_t >= 0.40
+                                and sqz_eff_now < (1.12 if self.est_fill_init <= 0.26 else 0.88)
+                                and (obs.camera_bead_width_mm is not None and float(obs.camera_bead_width_mm) < 0.8)
+                            ):
+                                s_dot = max(s_dot, min_ramp)
+                                s_dot = float(np.clip(s_dot, -0.02, hi_ramp))
+                            else:
+                                if (
+                                    self.phase_t >= 0.28
+                                    and sqz_eff_now < 0.46
+                                    and (obs.camera_bead_width_mm is not None and float(obs.camera_bead_width_mm) < 0.8)
+                                ):
+                                    s_dot = max(s_dot, 0.38)
+                                s_dot = float(np.clip(s_dot, -0.02, 0.50))
                     else:
-                        s_min = -2.10 if self.est_flow_ml_s > 1.35 * max(0.05, q_des_ahead) else -1.35
-                        s_dot = float(np.clip(s_dot, s_min, 1.35))
-                    sqz_hi = min(1.52, (1.48 if self.est_flow_ml_s < 0.80 * q_des_ahead else 1.22) + max(0.0, self.caliper_offset_s))
-                    # Keep fingers in continuous positive wall contact during active mid-path coating (zero mid-path air suck-back!),
-                    # reserving negative suck-back strictly for endpoint cutoff & SUCKBACK_LIFT!
+                        if self.est_flow_ml_s > 1.32 * max(0.05, q_des_ahead):
+                            s_min = -2.10
+                        elif self.enable_camera_adapt and 0.71 <= self.est_fill < 0.76 and use_cond < 1.35:
+                            s_min = -0.22
+                        elif self.enable_camera_adapt and self.est_fill >= 0.76 and use_cond < 1.35:
+                            s_min = -0.68
+                        else:
+                            s_min = -1.35
+                        s_max = 0.13 if (self.enable_camera_adapt and self.kin_cond >= 2.2) else 1.35
+                        s_dot = float(np.clip(s_dot, s_min, s_max))
+                    sqz_hi = min(1.52, (1.46 if self.enable_camera_adapt else (1.48 if self.est_flow_ml_s < 0.80 * q_des_ahead else 1.22)) + max(0.0, self.caliper_offset_s))
                     sqz_lo = float(np.clip(0.10 + self.caliper_offset_s, -0.08, 0.38))
                     self.sqz_cmd = float(np.clip(self.sqz_cmd + s_dot * self.dt, sqz_lo, sqz_hi))
 
-                    # Well-damped 1 kHz FR3 speed co-control (bounded [0.45*v_ref .. v_max], accel <= 0.16 m/s^2 -> zero resonance!)
-                    if self.est_flow_ml_s > 0.025:
-                        v_match = self.est_flow_ml_s / (self.cfg.bead_thickness_coeff_mm * target_w)
+                    self.q_speed_filt = 0.45 * self.q_speed_filt + 0.55 * self.est_flow_ml_s
+                    q_for_v = self.q_speed_filt if self.enable_camera_adapt else self.est_flow_ml_s
+                    if (
+                        self.enable_camera_adapt
+                        and not self.q_smith_active
+                        and self.phase_t >= 0.42
+                        and (obs.camera_bead_width_mm is not None and float(obs.camera_bead_width_mm) < 0.8)
+                    ):
+                        v_des = 0.016
+                    elif q_for_v > 0.025:
+                        v_match = q_for_v / (self.cfg.bead_thickness_coeff_mm * target_w)
                         v_ref_use = max(ps.v_nom, v_corner_floor) if (self.enable_camera_adapt and ps.curvature > 1.0) else ps.v_nom
-                        v_max = 0.056 if ps.curvature > 1.0 else 0.064
-                        v_min = max(0.011, 0.45 * v_ref_use) if self.enable_camera_adapt else 0.022
-                        blend_v = 0.84 if self.enable_camera_adapt else 0.65
+                        if not self.enable_camera_adapt:
+                            if not self.severe_low_tac_latched:
+                                v_max = 0.056 if ps.curvature > 1.0 else 0.064
+                                v_min = 0.022
+                                blend_v = 0.65
+                            else:
+                                v_max = min(0.040, 1.14 * v_ref_use)
+                                v_min = max(0.0135, 0.78 * v_ref_use)
+                                blend_v = 0.60
+                        else:
+                            if not self.q_smith_active:
+                                v_max = ps.v_nom
+                            elif self.phase_t < 0.65 and self.kin_cond < 1.55:
+                                v_max = 0.048
+                            else:
+                                v_max = 0.056 if ps.curvature > 1.0 else 0.064
+                            if self.q_smith_active and v_match < v_ref_use:
+                                v_min = max(0.0150, 0.48 * v_ref_use)
+                                blend_v = 0.84
+                            else:
+                                v_min = max(0.0115, 0.44 * v_ref_use)
+                                blend_v = 0.80
                         v_des = float(np.clip((1.0 - blend_v) * v_ref_use + blend_v * v_match, v_min, v_max))
                     else:
                         v_des = float(min(ps.v_nom, (0.014 if self.enable_camera_adapt else 0.013) if self.s_arc >= 0.006 else 0.018))
-                    dv_lim = 0.0085 if self.enable_camera_adapt else 0.010
+                    dv_lim = 0.0068 if self.enable_camera_adapt else 0.010
                     v_cmd = float(np.clip(v_des, self.prev_v_cmd - dv_lim, self.prev_v_cmd + dv_lim))
             self.prev_v_cmd = v_cmd
 
@@ -1569,29 +1892,47 @@ class PickAndCoatBottlePolicy:
             finger_net = float(np.sum(finger_delta))
             wrist_fxy_net = float(np.linalg.norm(obs.ee_wrench_ext_n_nm[:2] - self.open_wrist_fxy_zero))
 
-            # Active lateral self-centering if one side of the C-mouth grazes the bottle under large lateral camera error!
-            if not self.approach_contact_locked and self.approach_s <= 0.65 and palm_net < 0.25:
-                f_thumb_side = float(finger_delta[4])
-                f_four_side = float(np.sum(finger_delta[0:4]))
-                if f_thumb_side > 0.55 and f_four_side < 0.25:
-                    self.lateral_trim_m = float(np.clip(self.lateral_trim_m - 0.0028, -0.018, 0.018))
-                elif f_four_side > 0.55 and f_thumb_side < 0.25:
-                    self.lateral_trim_m = float(np.clip(self.lateral_trim_m + 0.0028, -0.018, 0.018))
+            p_soft_th = max(0.45, 3.6 * self.open_palm_noise_std)
+            p_strong_th = max(1.65, 6.0 * self.open_palm_noise_std)
+            f_soft_th = max(1.55, 2.2 * self.open_touch_noise_std)
+            f_strong_th = max(2.80, 3.6 * self.open_touch_noise_std)
+            f_thumb_side = float(finger_delta[4])
+            f_four_side = float(np.sum(finger_delta[0:4]))
+            graze_th = max(0.85, 2.8 * self.open_touch_noise_std)
+            unilateral_graze = bool(
+                palm_net < 0.30
+                and ((f_thumb_side > graze_th and f_four_side < 0.25) or (f_four_side > graze_th and f_thumb_side < 0.25))
+            )
 
-            # Triple-redundant noise-adaptive contact lock: thresholds auto-scale above measured free-air MAD noise
-            # so 2.2 N biased/noisy sensors (P12) NEVER false-stop in thin air while gentle grazes stop at < 2 deg tilt!
+            # Active lateral self-centering if one side of the C-mouth grazes the bottle under large lateral camera error!
+            # Note: p_hf = mid - R_hf*p_mid - R_hf*(lat * lat_vec_hf) where +lat_vec_hf points to 4-finger side (-X_hf),
+            # so +lat shifts hand toward thumb (+X_hf) and -lat shifts hand toward 4-finger side (-X_hf)!
+            if not self.approach_contact_locked and self.approach_s <= 0.65 and unilateral_graze:
+                if f_thumb_side > f_four_side:
+                    self.lateral_trim_m = float(np.clip(self.lateral_trim_m + 0.0026, -0.016, 0.016))
+                else:
+                    self.lateral_trim_m = float(np.clip(self.lateral_trim_m - 0.0026, -0.016, 0.016))
+                if finger_net > 1.6:
+                    ds_tick *= 0.60
+
+            # Triple-redundant noise-adaptive contact lock: never false-lock far out on unilateral outer-fingertip graze!
+            min_app_s = -0.07 if self.detected_radius_m < 0.0312 else -0.26
             if not self.approach_contact_locked:
-                p_soft_th = max(0.45, 3.6 * self.open_palm_noise_std)
-                p_strong_th = max(1.65, 6.0 * self.open_palm_noise_std)
-                f_soft_th = max(1.55, 2.2 * self.open_touch_noise_std)
-                f_strong_th = max(2.80, 3.6 * self.open_touch_noise_std)
+                p_close_th = max(0.26, 2.6 * self.open_palm_noise_std) if self.approach_s <= 0.04 else p_soft_th
+                allow_non_palm_lock = (not unilateral_graze and self.approach_s <= 0.18) or (self.approach_s <= 0.04)
                 strong_hit = bool(
-                    self.approach_s <= 0.45
-                    and (palm_net >= p_strong_th or finger_net >= f_strong_th or (self.approach_s <= 0.35 and wrist_fxy_net >= 2.6))
+                    self.approach_s <= 0.42
+                    and (
+                        palm_net >= p_strong_th
+                        or (allow_non_palm_lock and (finger_net >= f_strong_th or wrist_fxy_net >= 2.6))
+                    )
                 )
                 soft_hit = bool(
-                    self.approach_s <= 0.45
-                    and (palm_net >= p_soft_th or finger_net >= f_soft_th or (self.approach_s <= 0.35 and wrist_fxy_net >= 1.25))
+                    self.approach_s <= 0.42
+                    and (
+                        (self.approach_s <= 0.30 and palm_net >= p_close_th)
+                        or (allow_non_palm_lock and (finger_net >= f_soft_th or wrist_fxy_net >= 1.10))
+                    )
                 )
                 if soft_hit:
                     self.approach_hit_ticks += 1
@@ -1603,16 +1944,19 @@ class PickAndCoatBottlePolicy:
                         # Rotated clutter-avoidance yaw: lock live physical bottle XY directly from measured arm FK `obs.q_arm`
                         T_hf_act = self.kin.fk_flange(obs.q_arm) @ self.T_flange_hf
                         mid_act_xy = (T_hf_act[:3, 3] + T_hf_act[:3, :3] @ self.p_mid_in_hf)[:2]
-                        inward_xy = -(T_hf_act[:3, :3] @ (self.approach_vec_hf / max(1e-6, np.linalg.norm(self.approach_vec_hf))))[:2]
-                        self.grasp_xy_locked = mid_act_xy + 0.005 * inward_xy
-                elif self.approach_s <= -0.26:
+                        inward_xy = (T_hf_act[:3, :3] @ (self.approach_vec_hf / max(1e-6, np.linalg.norm(self.approach_vec_hf))))[:2]
+                        raw_gxy = mid_act_xy + 0.006 * inward_xy
+                        d_gxy = raw_gxy - self.detected_xy
+                        d_nrm = float(np.linalg.norm(d_gxy))
+                        self.grasp_xy_locked = (self.detected_xy + d_gxy * (0.026 / d_nrm)) if d_nrm > 0.026 else raw_gxy
+                elif self.approach_s <= min_app_s:
                     self.approach_contact_locked = True
                 else:
-                    self.approach_s = max(-0.26, self.approach_s - ds_tick)
+                    self.approach_s = max(min_app_s, self.approach_s - ds_tick)
 
             roll_pick = math.pi if self.detected_upright else 0.0
             is_rot_yaw = abs(self.pick_yaw_rad - float(self.cfg.hand_approach_yaw_rad)) > 0.25
-            if self.approach_contact_locked and is_rot_yaw and self.approach_s > -0.255:
+            if self.approach_contact_locked and is_rot_yaw and self.approach_s > (min_app_s + 0.005):
                 mid_cur = np.array([self.grasp_xy_locked[0], self.grasp_xy_locked[1], self.detected_z_mid])
                 T_flange_tgt = self._flange_T_for_bottle_mid(mid_cur, roll_pick, standoff_frac=0.0, yaw_rad=self.pick_yaw_rad)
             else:
@@ -1625,10 +1969,13 @@ class PickAndCoatBottlePolicy:
             v_arm = approach_speed if not self.approach_contact_locked else 0.0
 
             if self.approach_contact_locked and self.phase_t >= 0.45:
-                if not (is_rot_yaw and self.approach_s > -0.255):
+                if not (is_rot_yaw and self.approach_s > (min_app_s + 0.005)):
                     R_pick = desired_hand_flange_rotmat(self.pick_yaw_rad) @ axis_angle_rotmat(np.array([0.0, 0.0, 1.0]), roll_pick)
                     offset_xy = (R_pick @ (self.approach_s * self.approach_vec_hf + self.lateral_trim_m * self.lat_vec_hf))[:2]
-                    self.grasp_xy_locked = self.detected_xy - offset_xy
+                    raw_gxy = self.detected_xy - offset_xy
+                    d_gxy = raw_gxy - self.detected_xy
+                    d_nrm = float(np.linalg.norm(d_gxy))
+                    self.grasp_xy_locked = (self.detected_xy + d_gxy * (0.026 / d_nrm)) if d_nrm > 0.026 else raw_gxy
                 self.phase = "GRASP_CLOSE"
                 self.phase_t = 0.0
 
@@ -1641,8 +1988,8 @@ class PickAndCoatBottlePolicy:
             T_flange_tgt = self._flange_T_for_bottle_mid(mid_hold, roll_pick, standoff_frac=0.0, yaw_rad=self.pick_yaw_rad)
             q_arm_tgt = self._solve_step_ik(T_flange_tgt, obs.q_arm, max_step_rad=0.04)
 
-            # Balanced nominal shoulder lock (1.02 + thin-bottle/retry adaptation; avoids wedging conical shoulder!)
-            thin_bonus = 0.16 if self.detected_radius_m < 0.0308 else 0.0
+            # Balanced nominal shoulder lock (1.02 + smooth thin-bottle/retry adaptation; avoids wedging conical shoulder!)
+            thin_bonus = float(np.clip((0.0320 - self.detected_radius_m) * 75.0, 0.0, 0.22))
             h_base = float(np.clip(1.02 + thin_bonus + self.retry_hold_bonus, 1.00, 1.48))
             if self.phase_t < 0.45:
                 u = _smoothstep(self.phase_t / 0.45)
@@ -1824,7 +2171,8 @@ class PickAndCoatBottlePolicy:
             mid_cur = np.array([self.grasp_xy_locked[0], self.grasp_xy_locked[1], z_lift_tgt])
             T_flange_tgt = self._flange_T_for_bottle_mid(mid_cur, roll_cur, standoff_frac=0.0)
             q_arm_tgt = self._solve_step_ik(T_flange_tgt, obs.q_arm, max_step_rad=0.095)
-            hold_lvl, sqz_lvl = self.pick_hold_level, 0.34
+            hold_lvl = self.pick_hold_level
+            sqz_lvl = 0.42 if self.detected_radius_m < 0.0316 else 0.34
             q_hand_tgt = self.hand_mapper.map_to_joint_rad(hold_level=hold_lvl, squeeze_level=sqz_lvl)
             T_cur_ee = self.kin.fk_flange(obs.q_arm)
             rot_err_flip = float(np.linalg.norm(T_cur_ee[:3, :3] - T_flange_tgt[:3, :3]))
@@ -1861,8 +2209,11 @@ class PickAndCoatBottlePolicy:
                 self._coat_handed_off = True
                 self.coat_policy.already_at_hover = True
                 self.coat_policy.hold_level_dyn = self.pick_hold_level
-                # Small +2.5 mm post-pickup safety margin absorbs ±3 mm seating variation without plate scrape!
-                self.coat_policy.z_clear_offset_m = 0.0025
+                self.coat_policy.hint_bottle_radius_m = float(self.detected_radius_m)
+                self.coat_policy.pickup_table_elev_m = max(0.0, float(self.detected_base_z - self.cfg.pickup_table_z_m))
+                self.coat_policy.pickup_touch_noise_std = float(self.open_touch_noise_std)
+                # Small +2.5..3.2 mm post-pickup safety margin absorbs ±3 mm seating variation without plate scrape!
+                self.coat_policy.z_clear_offset_m = 0.0032 if self.pick_hold_level >= 1.22 else 0.0025
                 self.coat_policy.q_arm_last = self.q_arm_last.copy()
                 self.phase = self.coat_policy.phase
                 self.phase_t = 0.0

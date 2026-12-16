@@ -100,10 +100,8 @@ class WorkcellConfig:
     rh5dg2_urdf: str = str(DEFAULT_RH5DG2_URDF)
     rh5dg2_mesh_dir: str = str(DEFAULT_RH5DG2_MESH_DIR)
 
-    # Exact physical mounting of right_hand_flange on fr3_link8 (matches config/fr3_dual.json!)
-    # Right arm: -135 deg around local +Z of fr3_link8.
-    # If an adapter plate adds thickness along +Z, update xyz_m[2] (e.g. [0, 0, 0.03]).
-    flange_from_hand_flange_xyz_m: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    # Exact physical mounting of right_hand_flange on fr3_link8 (10 mm adapter plate along +Z, -135 deg around +Z).
+    flange_from_hand_flange_xyz_m: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.01])
     flange_from_hand_flange_wxyz: List[float] = field(
         default_factory=lambda: [0.382683432365, 0.0, 0.0, -0.923879532511]
     )

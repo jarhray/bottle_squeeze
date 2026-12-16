@@ -396,8 +396,32 @@ class RealFR3RH5DG2Backend(RobotBackend):
             f"topics=({self.cfg.real_cam_color_topic}, {self.cfg.real_cam_depth_topic})]"
         )
 
-    def tare_empty_hand(self, duration_s: float = 0.6) -> float:
-        """Sample empty-hand FR3 vertical force (sign-normalized) and return tare offset (N)."""
+    def tare_empty_hand(self, duration_s: float = 0.8, move_to_weigh_pose: Optional[bool] = None) -> float:
+        """
+        Sample empty-hand FR3 vertical force (sign-normalized) and store in `cfg.hand_empty_mass_tare_n`.
+        When `auto_approach` is enabled, moves the empty hand to the EXACT inverted `WEIGH_HOVER` joint
+        configuration first so pose-dependent overhang torque from uncalibrated hand/adapter/cable mass
+        cancels out 100% identically during bottle weighing!
+        """
+        do_move = self.auto_approach if move_to_weigh_pose is None else bool(move_to_weigh_pose)
+        if do_move:
+            nozzle_w = np.array(
+                [
+                    self.cfg.path_origin_xy_m[0],
+                    self.cfg.path_origin_xy_m[1],
+                    self.cfg.plate_top_z_m + self.cfg.nozzle_clearance_m + self.cfg.weigh_lift_z_m,
+                ],
+                dtype=np.float64,
+            )
+            T_w = flange_target_for_bottle_nozzle(nozzle_w, self.cfg)
+            ik_w = self.kin.solve_ik(T_w, seed_q=self.cfg.fr3_grasp_seed_rad, q_nominal=self.cfg.fr3_grasp_seed_rad)
+            if ik_w.success:
+                q_cur = np.asarray(self.robot.state.q, dtype=np.float64)
+                if float(np.max(np.abs(ik_w.q_rad - q_cur))) > 0.03:
+                    print("[RealFR3] Moving empty hand to exact WEIGH_HOVER pose for pose-matched gravity tare...", flush=True)
+                    self._issued_motion = True
+                    self.robot.move(self.franky.JointMotion(self.franky.JointState(ik_w.q_rad.tolist())))
+                time.sleep(0.25)
         samples = []
         t_end = time.monotonic() + duration_s
         sgn = float(self.cfg.fr3_wrench_sign)

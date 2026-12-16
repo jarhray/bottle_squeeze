@@ -952,11 +952,13 @@ class Sim2RealBottlePolicy:
                     self.hover_fz_mean = raw_fz
                     hover_rip = 1.4826 * float(np.median(np.abs(fz_arr_w - float(np.median(fz_arr_w))))) if len(fz_arr_w) >= 4 else 0.0
                     self.wrench_fz_ripple_n = max(self.pickup_wrist_fz_noise_std, hover_rip)
-                    tare_fz = (
-                        float(self.pickup_empty_fz_n)
-                        if (self.already_at_hover and self.pickup_empty_fz_n is not None and abs(self.pickup_empty_fz_n) > 0.35)
-                        else float(self.cfg.hand_empty_mass_tare_n)
-                    )
+                    if abs(float(self.cfg.hand_empty_mass_tare_n)) > 1e-4:
+                        # Prefer exact pose-matched WEIGH_HOVER empty-hand tare when --tare-empty was run!
+                        tare_fz = float(self.cfg.hand_empty_mass_tare_n)
+                    elif self.already_at_hover and self.pickup_empty_fz_n is not None and abs(self.pickup_empty_fz_n) > 0.35:
+                        tare_fz = float(self.pickup_empty_fz_n)
+                    else:
+                        tare_fz = 0.0
                     fz_mean = raw_fz - tare_fz
                     est_mass_kg = max(0.0, -fz_mean / 9.81)
                     if 0.06 <= est_mass_kg <= 0.70:

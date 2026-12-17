@@ -38,6 +38,7 @@ class LCornerTrajectory:
         l2: float = 0.060,
         v_straight: float = 0.036,
         v_corner: float = 0.013,
+        yaw_rad: float = 0.0,
     ):
         self.l1 = l1
         self.r = radius
@@ -46,6 +47,10 @@ class LCornerTrajectory:
         self.total_len = l1 + self.l_arc + l2
         self.v_straight = v_straight
         self.v_corner = v_corner
+        self.yaw_rad = float(yaw_rad)
+        c_y = float(np.cos(self.yaw_rad))
+        s_y = float(np.sin(self.yaw_rad))
+        self._rot2 = np.array([[c_y, -s_y], [s_y, c_y]], dtype=np.float64)
 
     def sample_by_arc(self, s: float) -> PathSample:
         s_clamped = float(np.clip(s, 0.0, self.total_len))
@@ -68,6 +73,10 @@ class LCornerTrajectory:
             xy = np.array([self.l1 + self.r, self.r + ds])
             tangent = np.array([0.0, 1.0])
             kappa = 0.0
+
+        if abs(self.yaw_rad) > 1e-12:
+            xy = self._rot2 @ xy
+            tangent = self._rot2 @ tangent
 
         # Smooth deceleration envelope centered around the 90-deg corner
         # Distance to corner interval [l1, l1 + l_arc]

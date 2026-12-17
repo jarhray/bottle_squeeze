@@ -94,6 +94,7 @@ def run_episode(
         "est_flow_ml_s": [],
         "est_fill_ratio": [],
         "est_viscosity_scale": [],
+        "camera_bead_width_mm": [],
         "s_arc_mm": [],
         "det_x_mm": [],
         "det_y_mm": [],
@@ -127,6 +128,13 @@ def run_episode(
 
             t0 = time.perf_counter()
             act = policy.act(obs)
+            if hasattr(backend, "set_hud_status"):
+                cam_w_str = f" camW={obs.camera_bead_width_mm:.1f}mm" if obs.camera_bead_width_mm is not None else ""
+                backend.set_hud_status(
+                    act.phase,
+                    f"sqz={act.squeeze_level:+.2f} s={act.extra.get('s_arc_mm', 0.0):.0f}mm "
+                    f"eP={act.est_p_kpa:.1f}kPa eQ={act.est_flow_ml_s:.2f}{cam_w_str}",
+                )
             if (
                 step_confirm
                 and act.phase != prev_phase
@@ -150,6 +158,8 @@ def run_episode(
                     if cp.hover_dry_test_z_m > 0.005:
                         info_parts.append(f"HOVER_DRY_TEST=+{cp.hover_dry_test_z_m*1000:.0f}mm(NO_SQUEEZE)")
                 print(f"[Step-Confirm] {' | '.join(info_parts)}", flush=True)
+                if hasattr(backend, "set_hud_status"):
+                    backend.set_hud_status(f"WAIT_CONFIRM -> {act.phase}", " | ".join(info_parts[1:]))
                 try:
                     ans = input("  Press [Enter] to continue, or type 'q' + [Enter] for safe stop (hand keeps grip): ").strip().lower()
                 except EOFError:
@@ -158,6 +168,8 @@ def run_episode(
                     print("[Step-Confirm] Operator requested safe stop.", flush=True)
                     break
                 confirmed_phases.add(act.phase)
+                if hasattr(backend, "set_hud_status"):
+                    backend.set_hud_status(act.phase, "confirmed")
                 t0 = time.perf_counter()
             prev_phase = act.phase
 
@@ -202,6 +214,9 @@ def run_episode(
             logs["est_flow_ml_s"].append(act.est_flow_ml_s)
             logs["est_fill_ratio"].append(act.est_fill_ratio)
             logs["est_viscosity_scale"].append(act.est_viscosity_scale)
+            logs["camera_bead_width_mm"].append(
+                float(obs.camera_bead_width_mm) if obs.camera_bead_width_mm is not None else float("nan")
+            )
             logs["s_arc_mm"].append(float(act.extra.get("s_arc_mm", 0.0)))
             logs["det_x_mm"].append(float(act.extra.get("det_x_mm", float("nan"))))
             logs["det_y_mm"].append(float(act.extra.get("det_y_mm", float("nan"))))
@@ -293,6 +308,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--tare-empty", action="store_true", help="Sample empty-hand FR3 wrench tare before pickup/insert")
     parser.add_argument("--camera-width-topic", type=str, default="/bottle_vision/bead_width_mm")
     parser.add_argument("--record", type=Path, default=None, help="Save full episode telemetry (.npz) for replay / real-to-sim calibration")
+    parser.add_argument("--record-video", type=Path, default=None, help="Record HUD-annotated third-person RealSense camera video (.mp4) during live run")
 
     args = parser.parse_args(argv)
     cfg = WorkcellConfig.load(args.config)
@@ -305,6 +321,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         max_steps = 640 if args.return_bottle else 480
     else:
         max_steps = 260
+    if args.mode == "live" and args.max_steps is None and cfg.fr3_relative_dynamics < 0.22:
+        # Scale live step budget automatically for slow cautious `--dynamics` (e.g. 0.05 -> ~4.4x longer moves)
+        dyn_scale = min(6.0, 0.22 / max(0.03, float(cfg.fr3_relative_dynamics)))
+        max_steps = int(round(max_steps * dyn_scale))
 
     backend = None
     try:
@@ -364,9 +384,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                 camera_width_topic=None if args.no_camera else args.camera_width_topic,
                 enable_third_person_camera=enable_tp_cam,
                 save_detect_overlay=args.save_detect_overlay,
+                record_video=args.record_video,
                 auto_approach=args.auto_approach,
             )
             backend.wait_until_ready(timeout_s=8.0)
+            if args.step_confirm and (args.tare_empty or args.auto_approach):
+                backend.set_hud_status("WAIT_CONFIRM -> STARTUP", "high-altitude tare + scan pose")
+                print(
+                    "[Step-Confirm] Next phase: STARTUP (high bottle-safe gravity tare z>=0.31m + move to scan pose)",
+                    flush=True,
+                )
+                try:
+                    ans = input("  Press [Enter] to begin startup motion, or type 'q' + [Enter] to abort: ").strip().lower()
+                except EOFError:
+                    ans = "q"
+                if ans in ("q", "quit", "stop", "n", "no"):
+                    print("[Step-Confirm] Operator aborted before startup motion.", flush=True)
+                    return 0
             if args.tare_empty:
                 tare_n = backend.tare_empty_hand(duration_s=0.6)
                 if args.start_mode == "in_hand":
@@ -494,6 +528,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"[Recorded] Saved telemetry -> {args.record}")
         return 0
     except HardwareSafetyError as exc:
+        if backend is not None and hasattr(backend, "set_hud_status"):
+            backend.set_hud_status("SAFETY_STOP", str(exc)[:80])
+            time.sleep(0.20)
         print(f"[SAFETY STOP] {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

@@ -375,12 +375,14 @@ def build_fr3_rh5dg2_bottle_xml(
         )
     belly_sectors_str = "\n".join(belly_sector_xml)
 
+    table_z = float(cfg.pickup_table_z_m) + float(table_z_mismatch_m)
+
     # Optional real 3D clutter distractors sitting on the pickup table (for RGB-D & collision stress testing)
     # contype=5 (bits 1+4), conaffinity=11 (bits 1+2+8) -> physically collides with bottle, RH5DG2 hand, AND FR3 arm!
     dist_xml = []
     for di, (dx, dy, hx, hy, hz) in enumerate(distractor_boxes):
         dist_xml.append(
-            f'    <geom name="distractor_{di}" type="box" pos="{dx:.4f} {dy:.4f} {table_z_mismatch_m + hz:.4f}" '
+            f'    <geom name="distractor_{di}" type="box" pos="{dx:.4f} {dy:.4f} {table_z + hz:.4f}" '
             f'size="{hx:.4f} {hy:.4f} {hz:.4f}" rgba="0.58 0.42 0.32 0.95" contype="5" conaffinity="11"/>'
         )
     distractor_str = "\n".join(dist_xml)
@@ -388,25 +390,33 @@ def build_fr3_rh5dg2_bottle_xml(
     ox, oy = float(cfg.path_origin_xy_m[0]), float(cfg.path_origin_xy_m[1])
     pz = float(cfg.plate_top_z_m)
     L1, R, L2 = float(cfg.l_leg1_m), float(cfg.l_radius_m), float(cfg.l_leg2_m)
+    yaw_p = float(np.deg2rad(float(getattr(cfg, "path_yaw_deg", 0.0))))
+    cp, sp = float(np.cos(yaw_p)), float(np.sin(yaw_p))
+    R2_p = np.array([[cp, -sp], [sp, cp]], dtype=np.float64)
+
+    def _p2w(lx: float, ly: float) -> Tuple[float, float]:
+        v = R2_p @ np.array([lx, ly], dtype=np.float64)
+        return float(ox + v[0]), float(oy + v[1])
 
     # Test plate centered around the L-corner path, top surface EXACTLY at z = plate_top_z_m
-    plate_cx = ox + 0.5 * (L1 + R)
-    plate_cy = oy + 0.5 * (R + L2)
-    plate_half_z = 0.5 * max(0.008, pz)
+    plate_cx, plate_cy = _p2w(0.5 * (L1 + R), 0.5 * (R + L2))
+    plate_half_z = 0.5 * max(0.008, pz - table_z)
     plate_center_z = pz - plate_half_z
 
     # L-corner reference guide strip sitting flush on top of test plate (z = pz + 0.0003)
     gz = pz + 0.0003
+    g1x, g1y = _p2w(0.5 * L1, 0.0)
+    g2x, g2y = _p2w(L1 + R, R + 0.5 * L2)
+    q_pz = f"{float(np.cos(0.5 * yaw_p)):.6f} 0 0 {float(np.sin(0.5 * yaw_p)):.6f}"
     guide_xml = [
-        f'<geom name="lguide_1" type="box" pos="{ox + 0.5*L1:.4f} {oy:.4f} {gz:.4f}" '
+        f'<geom name="lguide_1" type="box" pos="{g1x:.4f} {g1y:.4f} {gz:.4f}" quat="{q_pz}" '
         f'size="{0.5*L1 + 0.002:.4f} 0.0036 0.00025" rgba="0.14 0.56 0.64 0.85" contype="0" conaffinity="0"/>',
-        f'<geom name="lguide_2" type="box" pos="{ox + L1 + R:.4f} {oy + R + 0.5*L2:.4f} {gz:.4f}" '
+        f'<geom name="lguide_2" type="box" pos="{g2x:.4f} {g2y:.4f} {gz:.4f}" quat="{q_pz}" '
         f'size="0.0036 {0.5*L2 + 0.002:.4f} 0.00025" rgba="0.14 0.56 0.64 0.85" contype="0" conaffinity="0"/>',
     ]
     for k in range(12):
         th = -0.5 * np.pi + (k + 0.5) / 12.0 * (0.5 * np.pi)
-        gx = ox + L1 + R * np.cos(th)
-        gy = oy + R + R * np.sin(th)
+        gx, gy = _p2w(L1 + R * np.cos(th), R + R * np.sin(th))
         guide_xml.append(
             f'<geom name="lguide_arc_{k}" type="cylinder" pos="{gx:.4f} {gy:.4f} {gz:.4f}" '
             f'size="0.0036 0.00025" rgba="0.14 0.56 0.64 0.85" contype="0" conaffinity="0"/>'
@@ -419,7 +429,10 @@ def build_fr3_rh5dg2_bottle_xml(
         for i in range(num_bead_dots)
     )
 
-    bottle_z0 = pz + cfg.nozzle_clearance_m
+    R_inv_0 = desired_hand_flange_rotmat(float(cfg.hand_approach_yaw_rad))
+    coat_off_0 = np.asarray(getattr(cfg, "coating_nozzle_offset_hf_m", (0.0, 0.0, 0.0)), dtype=np.float64)
+    b_spawn = np.array([ox, oy, pz + cfg.nozzle_clearance_m], dtype=np.float64) - R_inv_0 @ coat_off_0
+    bottle_x0, bottle_y0, bottle_z0 = float(b_spawn[0]), float(b_spawn[1]), float(b_spawn[2])
 
     # Third-person RGB-D camera derived directly from unified WorkcellConfig (easy to update after calibration!)
     tp_calib = get_third_person_calibration(cfg)
@@ -477,13 +490,13 @@ def build_fr3_rh5dg2_bottle_xml(
     <geom name="d455_tripod_pole" type="cylinder" pos="{tp_calib.pos_base_m[0]:.4f} {tp_calib.pos_base_m[1]:.4f} {0.5 * tp_calib.pos_base_m[2]:.4f}"
           size="0.009 {0.5 * tp_calib.pos_base_m[2]:.4f}" rgba="0.22 0.24 0.28 0.85" contype="0" conaffinity="0"/>
 
-    <!-- Subtle tabletop pickup zone mat (visual marker, z = 0.0005 m) -->
-    <geom name="pickup_zone_mat" type="box" pos="{pzx_c:.4f} {pzy_c:.4f} 0.0004"
+    <!-- Subtle tabletop pickup zone mat (visual marker, z = table_z + 0.0004 m) -->
+    <geom name="pickup_zone_mat" type="box" pos="{pzx_c:.4f} {pzy_c:.4f} {table_z + 0.0004:.4f}"
           size="{pzx_h:.4f} {pzy_h:.4f} 0.0004" rgba="0.66 0.75 0.80 0.55" contype="0" conaffinity="0"/>
 
-    <!-- Optical Lab Table (z = {table_z_mismatch_m:.4f} m, FR3 base mounted on top) + L-Corner Test Plate -->
+    <!-- Optical Lab Table (z = {table_z:.4f} m) + L-Corner Test Plate -->
     <!-- contype=4, conaffinity=9 (collides with bottle=1 and FR3 links=8) -->
-    <geom name="table" type="plane" pos="0.35 0 {table_z_mismatch_m:.4f}" size="1.5 1.5 0.01" material="table_mat" contype="4" conaffinity="9"/>
+    <geom name="table" type="plane" pos="0.35 0 {table_z:.4f}" size="1.5 1.5 0.01" material="table_mat" contype="4" conaffinity="9"/>
 {distractor_str}
     <geom name="test_plate" type="box" pos="{plate_cx:.4f} {plate_cy:.4f} {plate_center_z:.4f}"
           size="0.135 0.135 {plate_half_z:.4f}" material="plate_mat"
@@ -506,7 +519,7 @@ def build_fr3_rh5dg2_bottle_xml(
     <!-- ========================================================================= -->
     <!-- MEASURED Ø66 mm × 225 mm (500 mL) SEGMENTED RIGID-SOFT SQUEEZE BOTTLE     -->
     <!-- ========================================================================= -->
-    <body name="bottle_root" pos="{ox:.5f} {oy:.5f} {bottle_z0:.5f}">
+    <body name="bottle_root" pos="{bottle_x0:.5f} {bottle_y0:.5f} {bottle_z0:.5f}">
       <freejoint name="bottle_free"/>
       <inertial pos="0 0 0.105" mass="0.295" diaginertia="0.00095 0.00095 0.00019"/>
       <site name="nozzle_tip" pos="0 0 0.000" size="0.0018" rgba="0.18 0.10 0.06 0.95"/>

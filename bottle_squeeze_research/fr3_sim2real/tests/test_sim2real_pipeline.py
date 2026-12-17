@@ -69,7 +69,12 @@ class TestFR3RH5DG2Sim2Real(unittest.TestCase):
 
     def test_01_fr3_l_corner_ik_and_franky_affine(self):
         """Full L-corner path + hover + lift IK succeeds with <1 mm err, >0.5 rad limit margin, and franky.Affine exactness."""
-        traj = LCornerTrajectory(self.cfg.l_leg1_m, self.cfg.l_radius_m, self.cfg.l_leg2_m)
+        traj = LCornerTrajectory(
+            self.cfg.l_leg1_m,
+            self.cfg.l_radius_m,
+            self.cfg.l_leg2_m,
+            yaw_rad=float(np.deg2rad(getattr(self.cfg, "path_yaw_deg", 0.0))),
+        )
         q_seed = np.asarray(self.cfg.fr3_grasp_seed_rad, dtype=np.float64)
         franky = try_import_franky()
         self.assertIsNotNone(franky, "Expected franky library to be discoverable from workspace .cache/franky-venv")

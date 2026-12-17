@@ -457,7 +457,9 @@ def flange_target_for_bottle_nozzle(
     """
     yaw = cfg.hand_approach_yaw_rad if approach_yaw_rad is None else float(approach_yaw_rad)
     R_base_hf = desired_hand_flange_rotmat(yaw)
-    p_nozzle_in_hf = np.asarray(cfg.bottle_nozzle_in_hand_flange_m, dtype=np.float64)
+    p_nozzle_in_hf = np.asarray(cfg.bottle_nozzle_in_hand_flange_m, dtype=np.float64) + np.asarray(
+        getattr(cfg, "coating_nozzle_offset_hf_m", (0.0, 0.0, 0.0)), dtype=np.float64
+    )
     p_base_hf = np.asarray(nozzle_xyz_base, dtype=np.float64) - R_base_hf @ p_nozzle_in_hf
     T_base_hf = make_tf(p_base_hf, R_base_hf)
 

@@ -79,30 +79,34 @@ case "$cmd" in
     ;;
   hover-dry-test)
     mkdir -p "$REPO_DIR/recordings"
+    ts="$(date +%Y%m%d_%H%M%S)"
     exec "$PY" -m bottle_squeeze_research.fr3_sim2real.deploy_real \
       --mode live \
       --start-mode table_upright \
-      --fr3-control-mode cartesian_impedance \
-      --dynamics 0.04 \
+      --fr3-control-mode joint \
+      --dynamics 0.18 \
       --tare-empty \
       --auto-approach \
       --hover-dry-test \
       --step-confirm \
       --save-detect-overlay "$REPO_DIR/recordings/real_detect_hover_test.png" \
-      --record "$REPO_DIR/recordings/real_hover_drytest_$(date +%Y%m%d_%H%M%S).npz" \
+      --record "$REPO_DIR/recordings/real_hover_drytest_${ts}.npz" \
+      --record-video "$REPO_DIR/recordings/real_hover_drytest_${ts}.mp4" \
       "$@"
     ;;
   live)
     mkdir -p "$REPO_DIR/recordings"
+    ts="$(date +%Y%m%d_%H%M%S)"
     exec "$PY" -m bottle_squeeze_research.fr3_sim2real.deploy_real \
       --mode live \
       --start-mode table_upright \
-      --fr3-control-mode cartesian_impedance \
-      --dynamics 0.05 \
+      --fr3-control-mode joint \
+      --dynamics 0.18 \
       --tare-empty \
       --auto-approach \
       --save-detect-overlay "$REPO_DIR/recordings/real_detect_check.png" \
-      --record "$REPO_DIR/recordings/real_bottle_run_$(date +%Y%m%d_%H%M%S).npz" \
+      --record "$REPO_DIR/recordings/real_bottle_run_${ts}.npz" \
+      --record-video "$REPO_DIR/recordings/real_bottle_run_${ts}.mp4" \
       "$@"
     ;;
   *)

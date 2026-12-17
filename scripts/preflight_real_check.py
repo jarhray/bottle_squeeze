@@ -157,6 +157,14 @@ def check_fr3(fr3_ip: str, verify_wrench_sign: bool = False) -> bool:
         _ok(f"Connected to FR3 @ {fr3_ip} (read-only, ZERO motion issued)")
         print(f"         q (rad)           = {np.round(q, 3).tolist()}")
         print(f"         EE xyz (m)        = {np.round(T_ee[:3, 3], 4).tolist()}")
+        try:
+            m_ee = float(getattr(st, "m_ee", float("nan")))
+            m_load = float(getattr(st, "m_load", float("nan")))
+            m_tot = float(getattr(st, "m_total", float("nan")))
+            c_ee = np.round(np.asarray(getattr(st, "F_x_Cee", [0, 0, 0]), dtype=np.float64), 4).tolist()
+            print(f"         Desk payload      = m_ee={m_ee:.3f} kg, m_load={m_load:.3f} kg, m_total={m_tot:.3f} kg, F_x_Cee={c_ee} m")
+        except Exception:
+            pass
         print(f"         Raw O_F_ext_hat_K = {np.round(w_raw_med[:3], 2).tolist()} N (raw Fz={w_raw_med[2]:+.2f} N, idle std={fz_rip_std:.2f} N)")
         print(f"         Policy wrench     = {np.round(w_norm_med[:3], 2).tolist()} N (fr3_wrench_sign={w_sign:+.1f} -> Fz={w_norm_med[2]:+.2f} N)")
         if abs(w_norm_med[2]) > 3.0:
@@ -276,7 +284,7 @@ def check_ros_hand_and_camera(check_hand: bool, check_camera: bool, timeout_s: f
             else:
                 _fail(
                     f"RH5DG2 {ns}/state NOT ready: connected={hs.connected}, enabled={hs.enabled}, "
-                    f"stale={hs.stale}, angle_valid={hs.angle_valid}, errors={errs}"
+                    f"stale={hs.stale}, angle_valid={hs.angle_valid}, errors={errs}, status={hs.status!r}"
                 )
                 ok = False
         if ts is None or not ts.valid:
@@ -289,9 +297,9 @@ def check_ros_hand_and_camera(check_hand: bool, check_camera: bool, timeout_s: f
             _ok(f"RH5DG2 {ns}/touch healthy (~{ts_hz:.1f} Hz, fingers_N={fn}, palm_N={palm})")
             if ts_hz < 2.2:
                 _warn(
-                    f"RH5DG2 RS-485 touch rate is {ts_hz:.1f} Hz (default ws_rh5dg2 right.yaml = 1.0 Hz). "
-                    f"Policy auto-compensates slow bus (`slow_bus_detected=True`); optionally set "
-                    f"`touch_rate: 3.0, angle_rate: 8.0, force_rate: 0.0, current_rate: 0.0` in ws_rh5dg2 right.yaml for even snappier tracking."
+                    f"RH5DG2 RS-485 touch rate is {ts_hz:.1f} Hz (likely per-register fallback). "
+                    f"Policy auto-compensates slow bus (`slow_bus_detected=True`); check `serial_read_mode: auto` "
+                    f"and `touch_rate: 30.0` in ws_rh5dg2 right.yaml for fast chunked block reads."
                 )
 
     if check_camera:
@@ -324,7 +332,11 @@ def check_ros_hand_and_camera(check_hand: bool, check_camera: bool, timeout_s: f
                     f"3D plane fit compensates up to 10 deg, but leveling/re-running calibrate_camera improves pickup precision."
                 )
             detector.capture_plate_background(rgb)
-            w_bg_check = detector.estimate_bead_width_from_rgb(rgb, np.asarray(cfg.path_origin_xy_m, dtype=np.float64), np.array([1.0, 0.0]))
+            yaw_p = float(np.deg2rad(getattr(cfg, "path_yaw_deg", 0.0)))
+            tang0 = np.array([np.cos(yaw_p), np.sin(yaw_p)], dtype=np.float64)
+            w_bg_check = detector.estimate_bead_width_from_rgb(
+                rgb, np.asarray(cfg.path_origin_xy_m, dtype=np.float64), tang0, trail_back_m=0.018, cross_half_m=0.024, center_tol_m=0.012
+            )
             _ok(f"Shadow-invariant plate background reference captured (empty-plate sanity width = {w_bg_check or 0.0:.2f} mm)")
             if det.valid:
                 n_obs = 0 if det.obstacle_pts_base is None else len(det.obstacle_pts_base)

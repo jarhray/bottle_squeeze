@@ -100,10 +100,10 @@ class WorkcellConfig:
     rh5dg2_urdf: str = str(DEFAULT_RH5DG2_URDF)
     rh5dg2_mesh_dir: str = str(DEFAULT_RH5DG2_MESH_DIR)
 
-    # Exact physical mounting of right_hand_flange on fr3_link8 (10 mm adapter plate along +Z, -135 deg around +Z).
+    # Exact physical mounting of right_hand_flange on fr3_link8 (10 mm adapter plate along +Z, +135 deg around +Z).
     flange_from_hand_flange_xyz_m: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.01])
     flange_from_hand_flange_wxyz: List[float] = field(
-        default_factory=lambda: [0.382683432365, 0.0, 0.0, -0.923879532511]
+        default_factory=lambda: [0.382683432365, 0.0, 0.0, 0.923879532511]
     )
 
     # FR3 ergonomic elbow-up grasp posture seed (rad) verified with >0.85 rad margin on all 7 joints
@@ -156,6 +156,10 @@ class WorkcellConfig:
     # L-corner trajectory start point [x, y] of nozzle tip on test plate (m, in FR3 base frame)
     # Verified peak-manipulability sweet spot (manip > 0.11, min joint limit margin > 0.85 rad)!
     path_origin_xy_m: List[float] = field(default_factory=lambda: [0.560, -0.050])
+    # Planar rotation of L-corner path in FR3 base frame (deg):
+    #   0 deg   -> Leg 1 along +X, Leg 2 along +Y (default MuJoCo side camera)
+    #   180 deg -> Leg 1 along -X (away from front camera), Leg 2 along -Y (unoccluded front-camera view!)
+    path_yaw_deg: float = 0.0
     # Nozzle hover clearance above plate top during coating (m)
     # 11 mm nominal ensures even heavy 80% full bottles (~470 g) maintain >=4 mm safe clearance!
     nozzle_clearance_m: float = 0.011
@@ -184,6 +188,10 @@ class WorkcellConfig:
     #     flange_pos - bottle_root = [-0.057, +0.128, +0.108] in world ->
     #     in hand_flange coords (X_h, Y_h, Z_h): bottle_root is at [+0.057, -0.108, +0.128]!
     bottle_nozzle_in_hand_flange_m: List[float] = field(default_factory=lambda: [0.055, -0.106, 0.128])
+    # Optional real-bottle inverted-coating nozzle offset in right_hand_flange frame (m).
+    # Compensates consistent real-bottle conical-shoulder pitch/nozzle geometry during inverted coating
+    # WITHOUT shifting upright pickup midpoint (`p_mid_in_hf`). Zero in ideal simulation.
+    coating_nozzle_offset_hf_m: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
 
     # Measured Ø66 mm × 225 mm (500 mL) soft bottle physical parameters (calibratable from real bottle!)
     bottle_total_volume_ml: float = 500.0
@@ -215,6 +223,10 @@ class WorkcellConfig:
     # convention (downward bottle weight = -m*g, upward table contact = +F_push, matching MuJoCo!).
     fr3_wrench_sign: float = -1.0
     # Safe real RH5DG2 startup register defaults (ws_rh5dg2 registers.hpp: mode=0 pos+force-guard, speed<=2500, force<=1000)
+    # NOTE: Disabled by default because RH5DG2 0x20-ACK (32) firmware causes ws_rh5dg2 `core.cpp` (which hardcodes
+    # expected_ack=1 for mode_set@1220 & force_set@1094) to disconnect! Enable only on ACK=1 firmware if needed.
+    hand_init_write_mode_force: bool = False
+    hand_init_write_speed: bool = False
     hand_init_speed_raw: int = 1000
     hand_init_force_raw: int = 800
 

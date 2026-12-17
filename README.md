@@ -81,23 +81,23 @@ cd ~/bottle_squeeze
 
 # Step 1：零动作只读硬件联调预检 + FR3 腕力正负号验证 + RH5DG2 真实串口刷新率/桌面倾斜角/空板背景校验（不发任何运动指令！）
 ./scripts/launch_real_workcell.sh preflight \
-  --fr3-ip 172.16.0.2 --verify-wrench-sign --check-ros --check-camera \
+  --fr3-ip 192.168.1.2 --verify-wrench-sign --check-ros --check-camera \
   --save-overlay /tmp/preflight_detect.png
 
 # Step 2：安全空中干跑演练（离涂布板 +40 mm、零挤压、每阶段按回车确认！先放一个空瓶或拧紧瓶盖的瓶子走通抓-翻-称-轨迹全流程）
 ./scripts/launch_real_workcell.sh hover-dry-test \
-  --fr3-ip 172.16.0.2 --return-bottle
+  --fr3-ip 192.168.1.2 --return-bottle
 
 # Step 3：换装倒置不自流出的非水状介质（如酱料/凝胶/护手霜），开启 --step-confirm 分步回车确认 + 低速 (--dynamics 0.05) 首次实涂！
 ./scripts/launch_real_workcell.sh live \
-  --fr3-ip 172.16.0.2 \
+  --fr3-ip 192.168.1.2 \
   --step-confirm \
   --dynamics 0.05 \
   --return-bottle
 
 # Step 4（验证稳定后）：去掉 --step-confirm 即可一键全自主连续执行；
-# 可选提速：在 ~/ws_rh5dg2/src/rh5dg2_bringup/config/right.yaml 中将 force_rate/current_rate 改为 0.0、
-# touch_rate 改为 3.0、angle_rate 改为 8.0 后重新 colcon build，可进一步降低 RS-485 触觉延迟（不改默认 1 Hz 策略也已自动补偿）。
+# 说明：配套 ws_rh5dg2 现已默认启用 `serial_read_mode: auto` 偶数字块读（angle/touch 最高 30 Hz），
+# bottle_squeeze 会自动识别高速块读模式并解锁 20 Hz 闭环控制（若某串口线回退到单寄存器慢速模式也会自动限频与慢总线补偿）。
 ```
 
 > **急停与安全保障**：

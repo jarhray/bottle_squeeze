@@ -13,7 +13,7 @@
     0.382683432365,
     0.0,
     0.0,
-    -0.923879532511
+    0.923879532511
   ],
   "fr3_home_rad": [
     0.0,
@@ -31,7 +31,7 @@
     -2.09,
     1.84,
     1.54,
-    -1.93
+    -0.3592
   ],
   "fr3_upright_pick_seed_rad": [
     -0.47,
@@ -40,7 +40,7 @@
     -2.26,
     1.57,
     1.34,
-    1.06
+    2.6308
   ],
   "fr3_scan_rad": [
     0.15,
@@ -61,35 +61,61 @@
   ],
   "pickup_zone_y_range_m": [
     -0.36,
-    -0.185
+    -0.1
   ],
-  "pickup_table_z_m": 0.0,
+  "pickup_table_z_m": -0.02,
   "pickup_standoff_m": 0.115,
-  "pickup_lift_z_m": 0.285,
+  "pickup_lift_z_m": 0.22,
   "third_person_cam_pos_base_m": [
-    1.1,
-    -0.54,
-    0.56
+    0.7642439445110547,
+    0.00618379520870474,
+    0.5213575066449708
   ],
   "third_person_cam_lookat_base_m": [
-    0.51,
-    -0.12,
-    0.12
+    0.31271,
+    0.053994,
+    0.0
   ],
-  "third_person_cam_fovy_deg": 46.0,
+  "third_person_cam_fovy_deg": 58.0,
   "third_person_cam_width": 640,
   "third_person_cam_height": 480,
-  "third_person_T_base_cam_opencv": null,
+  "third_person_T_base_cam_opencv": [
+    [
+      0.05785964902493712,
+      0.755051572655727,
+      -0.6531074824596828,
+      0.7642439445110547
+    ],
+    [
+      0.997467610574865,
+      -0.016619678789417502,
+      0.06915310644509409,
+      0.00618379520870474
+    ],
+    [
+      0.04135972520195225,
+      -0.6554547344455224,
+      -0.7541010968193649,
+      0.5213575066449708
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
   "third_person_intrinsics_fx_fy_cx_cy": null,
   "real_cam_color_topic": "/camera/camera/color/image_raw",
   "real_cam_depth_topic": "/camera/camera/aligned_depth_to_color/image_raw",
   "real_cam_info_topic": "/camera/camera/color/camera_info",
   "real_cam_depth_scale": 0.001,
-  "plate_top_z_m": 0.02,
+  "plate_top_z_m": -0.02,
   "path_origin_xy_m": [
-    0.56,
-    -0.05
+    0.51,
+    0.1
   ],
+  "path_yaw_deg": 180.0,
   "nozzle_clearance_m": 0.011,
   "l_leg1_m": 0.07,
   "l_radius_m": 0.02,
@@ -102,6 +128,11 @@
     0.055,
     -0.106,
     0.128
+  ],
+  "coating_nozzle_offset_hf_m": [
+    0.006,
+    0.0,
+    -0.05
   ],
   "bottle_total_volume_ml": 500.0,
   "bottle_empty_mass_kg": 0.052,
@@ -124,6 +155,8 @@
   "hand_use_skip_mask_for_hold": false,
   "hand_empty_mass_tare_n": 0.0,
   "fr3_wrench_sign": -1.0,
+  "hand_init_write_mode_force": false,
+  "hand_init_write_speed": false,
   "hand_init_speed_raw": 1000,
   "hand_init_force_raw": 800,
   "policy_checkpoint": "checkpoints/sim2real_tactile_policy.pt",

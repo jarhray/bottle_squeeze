@@ -602,13 +602,14 @@ class ThirdPersonBottleDetector:
         # Local tabletop Z directly under the detected bottle axis (accounts for tilted tripod!)
         z_bot_local = float(pl_a * (center_xy[0] - x_ref) + pl_b * (center_xy[1] - y_ref) + pl_c)
 
-        # Upright vs inverted detection: compare top 30 mm (pointed nozzle) vs bottom 55 mm (flat base)
+        # Upright vs inverted detection: compare top 30 mm (pointed nozzle) vs bottom 55 mm (flat base).
+        # Require bottom width < 42 mm as well so a sideways tether cap at the nozzle tip NEVER fools upright -> inverted!
         top_band = pts_c[pts_c[:, 2] >= z_top - 0.030]
         bot_band = pts_c[pts_c[:, 2] <= z_bot + 0.055]
         if len(top_band) >= 6 and len(bot_band) >= 8:
             w_top = float(np.percentile((top_band[:, :2] - center_xy) @ perp_unit, 92) - np.percentile((top_band[:, :2] - center_xy) @ perp_unit, 8))
             w_bot = float(np.percentile((bot_band[:, :2] - center_xy) @ perp_unit, 92) - np.percentile((bot_band[:, :2] - center_xy) @ perp_unit, 8))
-            is_upright = not (w_bot < w_top * 0.72)
+            is_upright = not (w_bot < w_top * 0.72 and w_bot < 0.042)
         else:
             is_upright = True
 
@@ -684,9 +685,13 @@ class ThirdPersonBottleDetector:
         return (1.0 - wy) * ((1.0 - wx) * p00 + wx * p10) + wy * ((1.0 - wx) * p01 + wx * p11)
 
     @staticmethod
-    def _extract_center_contiguous_width_mm(offsets_m: np.ndarray, hits: np.ndarray) -> float:
+    def _extract_center_contiguous_width_mm(
+        offsets_m: np.ndarray,
+        hits: np.ndarray,
+        center_tol_m: float = 0.0055,
+    ) -> float:
         """
-        Extract ONLY the contiguous bead segment crossing near the nozzle centerline (|center| <= 4.5 mm),
+        Extract ONLY the contiguous bead segment crossing near the nozzle centerline (`|center| <= center_tol_m`),
         ignoring isolated 1-pixel noise spikes or background scratches/shadows out on the plate wings!
         """
         if len(hits) < 3 or not np.any(hits):
@@ -712,8 +717,8 @@ class ThirdPersonBottleDetector:
                 o_lo = float(offsets_m[i])
                 o_hi = float(offsets_m[j - 1])
                 c_off = 0.5 * (o_lo + o_hi)
-                # Must lie near the projected nozzle trail (allows up to ±5 mm extrinsic projection offset)
-                if abs(c_off) <= 0.0055 or (o_lo <= 0.003 and o_hi >= -0.003):
+                # Must lie near the projected nozzle trail (allows up to ±center_tol_m extrinsic/tilt offset)
+                if abs(c_off) <= center_tol_m or (o_lo <= 0.003 and o_hi >= -0.003):
                     d_c = abs(c_off)
                     if d_c < best_dist:
                         best_dist = d_c
@@ -726,6 +731,9 @@ class ThirdPersonBottleDetector:
         rgb: np.ndarray,
         nozzle_xy_base: Sequence[float],
         tangent_xy_base: Sequence[float],
+        trail_back_m: float = 0.012,
+        cross_half_m: float = 0.015,
+        center_tol_m: float = 0.0055,
     ) -> Optional[float]:
         """
         Real-Background & Any-Fluid-Color Shadow-Invariant Bead Width Estimator (mm):
@@ -734,7 +742,7 @@ class ThirdPersonBottleDetector:
             and detects ANY fluid color (white cream, yellow gel, red sauce, dark paste, clear sheen) on ANY
             real background (wood, aluminum, textured lab bench, dark mat) using RGB + chromaticity contrast!
           - Mode 2 (No-background fallback): Computes local contrast against the clean outer plate wings
-            (`|off| >= 11 mm`) so ANY fluid color contrasting with the plate still works without hardcoding!
+            (`|off| >= 0.70 * cross_half_m`) so ANY fluid color contrasting with the plate still works!
         """
         nx, ny = float(nozzle_xy_base[0]), float(nozzle_xy_base[1])
         tx, ty = float(tangent_xy_base[0]), float(tangent_xy_base[1])
@@ -742,14 +750,13 @@ class ThirdPersonBottleDetector:
         if tn < 1e-6 or rgb is None or rgb.ndim != 3:
             return None
         tx, ty = tx / tn, ty / tn
-        # Sample 12 mm behind the nozzle so the bottle/nozzle tip doesn't occlude the freshly laid bead!
-        cx = nx - 0.012 * tx
-        cy = ny - 0.012 * ty
+        # Sample behind the nozzle so the bottle/nozzle tip doesn't occlude the freshly laid bead!
         pz = float(self.cfg.plate_top_z_m) + 0.001
         px, py = -ty, tx
 
-        # Probe 61 points across [-15 mm, +15 mm] (0.5 mm spacing)
-        offsets = np.linspace(-0.015, 0.015, 61)
+        # Probe cross-track profile at 0.5 mm spacing across [-cross_half_m, +cross_half_m]
+        n_off = max(31, int(round(2.0 * float(cross_half_m) / 0.0005)) + 1)
+        offsets = np.linspace(-float(cross_half_m), float(cross_half_m), n_off)
         H, W = rgb.shape[:2]
         use_bg = self.plate_bg_rgb is not None and self.plate_bg_rgb.shape[:2] == (H, W)
         # Keep intrinsics aligned with incoming RGB resolution
@@ -759,9 +766,10 @@ class ThirdPersonBottleDetector:
         valid_offs = []
         cur_samples = []
         bg_samples = []
-        # Average 3 longitudinal slices along the bead tangent (10.5, 12.0, 13.5 mm behind nozzle):
+        # Average 3 longitudinal slices along the bead tangent around `trail_back_m`:
         # kills real camera shot noise with ZERO transverse width blur/dilation!
-        long_backs = (0.0105, 0.0120, 0.0135)
+        bk0 = max(0.006, float(trail_back_m))
+        long_backs = (bk0 - 0.0015, bk0, bk0 + 0.0015)
         for off in offsets:
             c_acc = []
             b_acc = []
@@ -785,7 +793,9 @@ class ThirdPersonBottleDetector:
 
         offs_arr = np.asarray(valid_offs, dtype=np.float64)
         cur_arr = np.asarray(cur_samples, dtype=np.float64)  # (M, 3)
-        wing_mask = np.abs(offs_arr) >= 0.0105
+        wing_thr = max(0.0105, 0.70 * float(cross_half_m))
+        wing_mask = np.abs(offs_arr) >= wing_thr
+        c_tol = float(center_tol_m)
 
         if use_bg and len(bg_samples) == len(valid_offs) and int(np.sum(wing_mask)) >= 6:
             bg_arr = np.asarray(bg_samples, dtype=np.float64)
@@ -804,14 +814,14 @@ class ThirdPersonBottleDetector:
             med_w = float(np.median(s_wing))
             mad_w = 1.4826 * float(np.median(np.abs(s_wing - med_w)))
             thr_det = max(24.0, med_w + 3.8 * max(mad_w, 3.0))
-            center_mask = np.abs(offs_arr) <= 0.0055
+            center_mask = np.abs(offs_arr) <= c_tol
             peak_c = float(np.max(score[center_mask])) if np.any(center_mask) else 0.0
             if peak_c <= thr_det:
                 return 0.0
             # Half-maximum (FWHM) edge threshold eliminates bilinear/defocus edge bloom across arbitrary fluid contrast!
             thr_fwhm = max(thr_det, med_w + 0.48 * (peak_c - med_w))
             hits = score > thr_fwhm
-            return self._extract_center_contiguous_width_mm(offs_arr, hits)
+            return self._extract_center_contiguous_width_mm(offs_arr, hits, center_tol_m=c_tol)
 
         # Mode 2 (No empty-plate reference): wing-relative local contrast (works for ANY contrasting fluid color!)
         if int(np.sum(wing_mask)) >= 6:
@@ -822,18 +832,18 @@ class ThirdPersonBottleDetector:
                 med_w = float(np.median(w_dists))
                 mad_w = 1.4826 * float(np.median(np.abs(w_dists - med_w)))
                 thr_det = max(26.0, med_w + 4.0 * max(mad_w, 3.5))
-                center_mask = np.abs(offs_arr) <= 0.0055
+                center_mask = np.abs(offs_arr) <= c_tol
                 peak_c = float(np.max(d_loc[center_mask])) if np.any(center_mask) else 0.0
                 if peak_c <= thr_det:
                     return 0.0
                 thr_fwhm = max(thr_det, med_w + 0.48 * (peak_c - med_w))
                 hits = d_loc > thr_fwhm
-                return self._extract_center_contiguous_width_mm(offs_arr, hits)
+                return self._extract_center_contiguous_width_mm(offs_arr, hits, center_tol_m=c_tol)
 
         # Final legacy dark-bead fallback if both wings are heavily occluded
         lum = 0.299 * cur_arr[:, 0] + 0.587 * cur_arr[:, 1] + 0.114 * cur_arr[:, 2]
         hits = (lum < 95.0) & (cur_arr[:, 0] >= cur_arr[:, 2] - 8.0)
-        return self._extract_center_contiguous_width_mm(offs_arr, hits)
+        return self._extract_center_contiguous_width_mm(offs_arr, hits, center_tol_m=c_tol)
 
 
 def render_detection_overlay(

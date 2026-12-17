@@ -22,6 +22,8 @@ from __future__ import annotations
 import fcntl
 import math
 import os
+import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -127,6 +129,230 @@ class _ArmFileLock:
                 self._fp = None
 
 
+class _LiveCameraVideoRecorder:
+    """
+    Lightweight background MP4 video recorder for real-hardware third-person RGB-D diagnosis.
+    Pipes HUD-annotated frames (phase, FR3 EE/flange projection, pickup ROI, L-corner path,
+    detected bottle axis, wrist Fz, tactile sum) into `ffmpeg` so every live run — including
+    startup moves, [Step-Confirm] pauses, and any [SAFETY STOP] — is captured for replay!
+    """
+
+    def __init__(self, backend: "RealFR3RH5DG2Backend", out_path: Path, fps: float = 12.0, max_width: int = 960):
+        self._backend = backend
+        self.out_path = Path(out_path)
+        self.fps = float(fps)
+        self.max_width = int(max_width)
+        self._stop_evt = threading.Event()
+        self._proc: Optional[subprocess.Popen] = None
+        self._frame_count = 0
+        self._out_size: Optional[tuple[int, int]] = None
+        self._t0 = time.monotonic()
+        self._ffmpeg = shutil.which("ffmpeg")
+        self._thread: Optional[threading.Thread] = None
+        if self._ffmpeg:
+            self.out_path.parent.mkdir(parents=True, exist_ok=True)
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        else:
+            print("[VideoRecorder] WARN: ffmpeg not found; skipping live camera MP4 recording.", flush=True)
+
+    def _start_ffmpeg(self, w: int, h: int) -> bool:
+        assert self._ffmpeg is not None
+        cmd = [
+            self._ffmpeg,
+            "-y",
+            "-loglevel", "error",
+            "-f", "rawvideo",
+            "-vcodec", "rawvideo",
+            "-pix_fmt", "rgb24",
+            "-s", f"{w}x{h}",
+            "-r", f"{self.fps:.2f}",
+            "-i", "-",
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-crf", "23",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            str(self.out_path),
+        ]
+        try:
+            self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            self._out_size = (w, h)
+            print(f"[VideoRecorder] Recording third-person camera ({w}x{h} @ {self.fps:.0f} fps) -> {self.out_path}", flush=True)
+            return True
+        except Exception as exc:
+            print(f"[VideoRecorder] WARN: failed to start ffmpeg: {exc}", flush=True)
+            self._proc = None
+            return False
+
+    def _render_frame(self, rgb: np.ndarray, det: Optional[BottleDetection3D], phase: str, detail: str) -> np.ndarray:
+        from PIL import Image, ImageDraw
+
+        src_h, src_w = rgb.shape[:2]
+        scale = min(1.0, float(self.max_width) / max(1, src_w))
+        out_w = max(2, int(round(src_w * scale)) & ~1)
+        out_h = max(2, int(round(src_h * scale)) & ~1)
+        img = Image.fromarray(rgb)
+        if (out_w, out_h) != (src_w, src_h):
+            img = img.resize((out_w, out_h), Image.BILINEAR)
+        draw = ImageDraw.Draw(img)
+
+        calib = self._backend.tp_calib
+        cfg = self._backend.cfg
+        sx = out_w / max(1.0, float(calib.width))
+        sy = out_h / max(1.0, float(calib.height))
+
+        def proj_pt(p_base):
+            res = calib.project_base_point(p_base)
+            if res is None:
+                return None
+            return (float(res[0]) * sx, float(res[1]) * sy)
+
+        # 1. Draw pickup zone trapezoid on pickup_table_z_m (cyan)
+        x0, x1 = cfg.pickup_zone_x_range_m
+        y0, y1 = cfg.pickup_zone_y_range_m
+        zt = float(cfg.pickup_table_z_m)
+        z_corners = [proj_pt([x, y, zt]) for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+        if all(c is not None for c in z_corners):
+            draw.polygon(z_corners, outline=(40, 200, 245))
+
+        # 2. Draw L-corner coating reference path on plate_top_z_m (yellow, with green start marker)
+        ox, oy = float(cfg.path_origin_xy_m[0]), float(cfg.path_origin_xy_m[1])
+        zp = float(cfg.plate_top_z_m)
+        L1, R, L2 = float(cfg.l_leg1_m), float(cfg.l_radius_m), float(cfg.l_leg2_m)
+        yaw_p = math.radians(float(getattr(cfg, "path_yaw_deg", 0.0)))
+        cp, sp = math.cos(yaw_p), math.sin(yaw_p)
+        R2_p = np.array([[cp, -sp], [sp, cp]], dtype=np.float64)
+        local_pts = [(0.0, 0.0), (L1, 0.0)]
+        for k in range(1, 9):
+            th = (k / 9.0) * (0.5 * math.pi)
+            local_pts.append((L1 + R * math.sin(th), R * (1.0 - math.cos(th))))
+        local_pts.extend([(L1 + R, R), (L1 + R, R + L2)])
+        l_pts = []
+        for lx, ly in local_pts:
+            v = R2_p @ np.array([lx, ly], dtype=np.float64)
+            l_pts.append(proj_pt([ox + float(v[0]), oy + float(v[1]), zp]))
+        for a, b in zip(l_pts[:-1], l_pts[1:]):
+            if a is not None and b is not None:
+                draw.line([a, b], fill=(255, 220, 40), width=2)
+        if l_pts and l_pts[0] is not None:
+            s0 = l_pts[0]
+            draw.ellipse([s0[0] - 3, s0[1] - 3, s0[0] + 3, s0[1] + 3], fill=(40, 235, 90), outline=(255, 255, 255))
+
+        # 3. Draw bottle detection bbox + axis + midpoint dot if available
+        if det is not None and det.valid:
+            u0, v0, u1, v1 = det.bbox_uv
+            if u1 > u0 and v1 > v0:
+                draw.rectangle([u0 * sx, v0 * sy, u1 * sx, v1 * sy], outline=(50, 220, 255), width=2)
+            pb = proj_pt([det.center_xy_m[0], det.center_xy_m[1], det.base_z_m])
+            pt = proj_pt([det.center_xy_m[0], det.center_xy_m[1], det.top_z_m])
+            pm = proj_pt(det.midpoint_xyz_m)
+            if pb is not None and pt is not None:
+                draw.line([pb, pt], fill=(40, 240, 120), width=2)
+            if pm is not None:
+                r = 5
+                draw.ellipse([pm[0] - r, pm[1] - r, pm[0] + r, pm[1] + r], fill=(255, 110, 40), outline=(255, 255, 255))
+
+        # 4. Draw live FR3 flange & palm-center markers (magenta/red) for visual hand-eye & clearance diagnosis
+        ee_str = ""
+        fz_str = ""
+        try:
+            st = self._backend.robot.state
+            T_ee = from_franky_affine(st.O_T_EE)
+            T_fl = T_ee @ self._backend._F_T_EE_inv
+            T_hf = T_fl @ self._backend._T_flange_hf
+            p_fl = T_fl[:3, 3]
+            p_palm = T_hf[:3, :3] @ np.array([0.015, 0.0, 0.09]) + T_hf[:3, 3]
+            p_nz = T_hf[:3, :3] @ self._backend._p_nozzle_in_hf + T_hf[:3, 3]
+            ee_str = f"FL=({p_fl[0]*1000:.0f},{p_fl[1]*1000:.0f},{p_fl[2]*1000:.0f})mm"
+            fz = float(self._backend.cfg.fr3_wrench_sign) * float(st.O_F_ext_hat_K[2])
+            fz_str = f"Fz={fz:+.2f}N"
+            u_fl = proj_pt(p_fl)
+            u_pm = proj_pt(p_palm)
+            u_nz = proj_pt(p_nz)
+            if u_fl is not None and u_pm is not None:
+                draw.line([u_fl, u_pm], fill=(255, 50, 210), width=2)
+            for pt_u, col in ((u_fl, (255, 60, 220)), (u_nz, (255, 50, 50))):
+                if pt_u is not None:
+                    r = 4
+                    draw.ellipse([pt_u[0] - r, pt_u[1] - r, pt_u[0] + r, pt_u[1] + r], fill=col, outline=(255, 255, 255))
+        except Exception:
+            pass
+
+        # 5. Touch summary
+        touch_str = ""
+        with self._backend._ros_lock:
+            ts = self._backend._touch_msg
+        if ts is not None and getattr(ts, "valid", False):
+            f_sum = float(np.sum(ts.normal_force_n))
+            pr = list(ts.palm_raw)
+            p_sum = float(pr[0] + pr[3] + pr[6]) * 0.01
+            touch_str = f"Touch={f_sum:.1f}N Palm={p_sum:.1f}N"
+
+        # 6. Top HUD banner
+        dt_s = time.monotonic() - self._t0
+        det_str = (
+            f"Det=({det.center_xy_m[0]*1000:.0f},{det.center_xy_m[1]*1000:.0f})mm {'UP' if det.is_upright else 'INV'}"
+            if (det is not None and det.valid)
+            else "Det=none"
+        )
+        line1 = f"t={dt_s:6.2f}s | {phase} | {ee_str} | {fz_str} | {touch_str}"
+        line2 = f"{det_str}" + (f" | {detail}" if detail else "")
+        draw.rectangle([0, 0, out_w, 34], fill=(12, 18, 28))
+        draw.text((8, 4), line1, fill=(240, 248, 255))
+        draw.text((8, 18), line2, fill=(170, 225, 255))
+        return np.asarray(img, dtype=np.uint8)
+
+    def _run(self) -> None:
+        period = 1.0 / max(1.0, self.fps)
+        while not self._stop_evt.is_set():
+            t_loop = time.monotonic()
+            with self._backend._ros_lock:
+                rgb = None if self._backend._tp_rgb is None else self._backend._tp_rgb.copy()
+                det = self._backend._last_bottle_det
+                phase = self._backend._hud_phase
+                detail = self._backend._hud_detail
+            if rgb is not None:
+                try:
+                    frame = self._render_frame(rgb, det, phase, detail)
+                    h, w = frame.shape[:2]
+                    if self._proc is None:
+                        if not self._start_ffmpeg(w, h):
+                            return
+                    if self._proc is not None and self._proc.stdin is not None and self._out_size == (w, h):
+                        self._proc.stdin.write(frame.tobytes())
+                        self._frame_count += 1
+                except BrokenPipeError:
+                    break
+                except Exception:
+                    pass
+            rem = period - (time.monotonic() - t_loop)
+            if rem > 0:
+                self._stop_evt.wait(rem)
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        if self._proc is not None:
+            try:
+                if self._proc.stdin is not None:
+                    self._proc.stdin.close()
+                self._proc.wait(timeout=5.0)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            finally:
+                self._proc = None
+            if self._frame_count > 0:
+                print(
+                    f"[VideoRecorder] Saved live camera recording ({self._frame_count} frames, {self._frame_count/self.fps:.1f}s) -> {self.out_path}",
+                    flush=True,
+                )
+
+
 class RealFR3RH5DG2Backend(RobotBackend):
     """
     Production real-robot backend combining Franka FR3 (`franky`) + RH5DG2 (`ROS 2`).
@@ -141,6 +367,7 @@ class RealFR3RH5DG2Backend(RobotBackend):
         camera_width_topic: Optional[str] = "/bottle_vision/bead_width_mm",
         enable_third_person_camera: bool = True,
         save_detect_overlay: Optional[Path] = None,
+        record_video: Optional[Path] = None,
         auto_approach: bool = False,
         require_touch: bool = True,
         max_state_age_s: float = 0.60,
@@ -156,7 +383,11 @@ class RealFR3RH5DG2Backend(RobotBackend):
         self.camera_width_topic = camera_width_topic
         self.enable_third_person_camera = enable_third_person_camera
         self.save_detect_overlay = Path(save_detect_overlay) if save_detect_overlay is not None else None
+        self.record_video = Path(record_video) if record_video is not None else None
         self._overlay_saved = False
+        self._hud_phase = "INIT"
+        self._hud_detail = ""
+        self._video_recorder: Optional[_LiveCameraVideoRecorder] = None
         self.auto_approach = auto_approach
         self.require_touch = require_touch
         self.max_state_age_s = max_state_age_s
@@ -192,6 +423,7 @@ class RealFR3RH5DG2Backend(RobotBackend):
         self._hand_state_mono = 0.0
         self._touch_msg: Any = None
         self._touch_mono = 0.0
+        self._touch_dt_ema_s = 1.0  # Auto-tracks live ws_rh5dg2 touch period (~0.033s in block mode vs ~1.0s in single mode)
         self._cam_width_mm: Optional[float] = None
         self._cam_mono = 0.0
         self._tp_rgb: Optional[np.ndarray] = None
@@ -204,18 +436,29 @@ class RealFR3RH5DG2Backend(RobotBackend):
             cfg.flange_from_hand_flange_xyz_m,
             quat_wxyz_to_rotmat(cfg.flange_from_hand_flange_wxyz),
         )
-        self._p_nozzle_in_hf = np.asarray(cfg.bottle_nozzle_in_hand_flange_m, dtype=np.float64)
+        self._p_nozzle_in_hf = np.asarray(cfg.bottle_nozzle_in_hand_flange_m, dtype=np.float64) + np.asarray(
+            getattr(cfg, "coating_nozzle_offset_hf_m", (0.0, 0.0, 0.0)), dtype=np.float64
+        )
         self._prev_nozzle_base: Optional[np.ndarray] = None
         self._rgb_w_hist: list[float] = []
         self._hand_configured = False
+        self._last_hand_raw_cmd: Optional[np.ndarray] = None
+        self._last_hand_cmd_mono: float = 0.0
         self._driver_fault: Optional[str] = None
         self._cmd_id = 0
         self._start_mono = time.monotonic()
 
         self._init_ros_node()
+        if self.enable_third_person_camera and self.record_video is not None:
+            self._video_recorder = _LiveCameraVideoRecorder(self, self.record_video, fps=12.0, max_width=960)
         # NOTE: CartesianImpedanceTracker is started LAZILY on the first send_action() AFTER
         # wait_until_ready(), tare_empty_hand(), and move_to_start_pose_safely() complete so
         # blocking JointMotion startup NEVER preempts or kills the 1 kHz impedance controller!
+
+    def set_hud_status(self, phase: str, detail: str = "") -> None:
+        with self._ros_lock:
+            self._hud_phase = str(phase)
+            self._hud_detail = str(detail)
 
     def _read_F_T_EE(self) -> np.ndarray:
         """Read configured flange-to-EE transform from FR3 state (identity if unset)."""
@@ -229,6 +472,12 @@ class RealFR3RH5DG2Backend(RobotBackend):
         import rclpy  # type: ignore
         from rclpy.qos import QoSPresetProfiles  # type: ignore
         from rh5dg2_interfaces.msg import CommandResult, HandState, JointCommand, TouchState  # type: ignore
+        try:
+            from rh5dg2_interfaces.srv import SetEnabled  # type: ignore
+            from std_srvs.srv import Trigger  # type: ignore
+        except Exception:
+            SetEnabled = None
+            Trigger = None
         from sensor_msgs.msg import CameraInfo, Image as RosImage  # type: ignore
         from std_msgs.msg import Float32  # type: ignore
 
@@ -242,6 +491,11 @@ class RealFR3RH5DG2Backend(RobotBackend):
         self._speed_pub = self._node.create_publisher(JointCommand, f"{ns}/speed_set", 1)
         self._force_pub = self._node.create_publisher(JointCommand, f"{ns}/force_set", 1)
         self._mode_pub = self._node.create_publisher(JointCommand, f"{ns}/mode_set", 1)
+        self._SetEnabled = SetEnabled
+        self._Trigger = Trigger
+        self._enable_cli = self._node.create_client(SetEnabled, f"{ns}/set_enabled") if SetEnabled is not None else None
+        self._clear_stop_cli = self._node.create_client(Trigger, f"{ns}/clear_stop") if Trigger is not None else None
+        self._last_reenable_mono = 0.0
         self._node.create_subscription(HandState, f"{ns}/state", self._on_hand_state, 1)
         self._node.create_subscription(
             TouchState, f"{ns}/touch", self._on_touch_state, QoSPresetProfiles.SENSOR_DATA.value
@@ -270,9 +524,14 @@ class RealFR3RH5DG2Backend(RobotBackend):
             self._hand_state_mono = time.monotonic()
 
     def _on_touch_state(self, msg):
+        now = time.monotonic()
         with self._ros_lock:
+            if getattr(msg, "valid", False) and self._touch_mono > 0.0:
+                dt = now - self._touch_mono
+                if 0.005 <= dt <= 3.0:
+                    self._touch_dt_ema_s = 0.75 * self._touch_dt_ema_s + 0.25 * dt
             self._touch_msg = msg
-            self._touch_mono = time.monotonic()
+            self._touch_mono = now
 
     def _on_cmd_result(self, msg):
         if not msg.accepted:
@@ -318,18 +577,31 @@ class RealFR3RH5DG2Backend(RobotBackend):
 
     def configure_hand_defaults(self) -> None:
         """
-        Explicitly initialize real RH5DG2 mode/speed/force registers before motion so leftover
-        force-control mode or low force/speed settings from previous sessions NEVER sabotage grasp/squeeze!
+        Optionally initialize real RH5DG2 mode/speed/force registers before motion.
+
+        Skipped by default (`hand_init_write_mode_force=False`, `hand_init_write_speed=False`) because
+        RH5DG2 hands with 0x20 (32) block-write ACK firmware disconnect in `ws_rh5dg2/core.cpp` when
+        writing `mode_set` (1220) or `force_set` (1094), which hardcode `expected_ack=1`.
         """
         if self._hand_configured:
             return
         spd = int(np.clip(int(self.cfg.hand_init_speed_raw), 100, 2500))
         frc = int(np.clip(int(self.cfg.hand_init_force_raw), 200, 1000))
-        for pub, vals in (
-            (self._mode_pub, [0] * 13),     # mode 0 = position + speed/force protection
-            (self._speed_pub, [spd] * 13),  # smooth responsive speed
-            (self._force_pub, [frc] * 13),  # firm holding & viscous-paste squeeze force ceiling
-        ):
+        writes = []
+        if bool(getattr(self.cfg, "hand_init_write_mode_force", False)):
+            writes.append(("mode=0", self._mode_pub, [0] * 13))
+        if bool(getattr(self.cfg, "hand_init_write_speed", False)):
+            writes.append((f"speed={spd}/2500", self._speed_pub, [spd] * 13))
+        if bool(getattr(self.cfg, "hand_init_write_mode_force", False)):
+            writes.append((f"force={frc}/1000", self._force_pub, [frc] * 13))
+        if not writes:
+            self._hand_configured = True
+            print(
+                "[RealRH5DG2] Keeping power-on mode/speed/force registers (skipping startup 1220/1108/1094 writes for 0x20-ACK compatibility)",
+                flush=True,
+            )
+            return
+        for _, pub, vals in writes:
             msg = self._JointCommand()
             msg.header.stamp = self._node.get_clock().now().to_msg()
             msg.header.frame_id = f"{self.cfg.side}_hand_base"
@@ -339,32 +611,165 @@ class RealFR3RH5DG2Backend(RobotBackend):
             pub.publish(msg)
             time.sleep(0.06)
         self._hand_configured = True
-        print(f"[RealRH5DG2] Initialized mode=0 (pos+guard), speed={spd}/2500, force={frc}/1000", flush=True)
+        print(f"[RealRH5DG2] Initialized {', '.join(lbl for lbl, _, _ in writes)}", flush=True)
 
     def _ensure_impedance_tracker(self) -> None:
-        """Lazily start franky CartesianImpedanceTracker AFTER startup moves finish."""
+        """Lazily start franky CartesianImpedanceTracker AFTER startup moves & motionless scan finish."""
         if self._tracker is not None:
             if not self._tracker.is_running:
                 raise HardwareSafetyError("FR3 CartesianImpedanceTracker stopped unexpectedly (FCI reflex/limit?).")
             return
-        posture_q = self.cfg.fr3_upright_pick_seed_rad if self.start_mode == "table_upright" else self.cfg.fr3_grasp_seed_rad
-        posture_k = (
-            np.array([2.5, 2.5, 2.5, 2.5, 1.5, 1.5, 0.3], dtype=np.float64)
-            if self.start_mode == "table_upright"
-            else np.array([4.0, 4.0, 4.0, 4.0, 2.0, 2.0, 1.2], dtype=np.float64)
-        )
-        posture = self.franky.PostureTask(
-            target=np.asarray(posture_q, dtype=np.float64),
-            stiffness=posture_k,
-        )
+        # Always seed PostureTask to ACTUAL current joint angles (never a far-away seed pose that whips the elbow!)
+        q_now = np.asarray(self.robot.state.q, dtype=np.float64)
+        posture_k = np.array([5.0, 5.0, 5.0, 5.0, 3.0, 3.0, 1.5], dtype=np.float64)
+        posture = self.franky.PostureTask(target=q_now, stiffness=posture_k)
+        filters = None
+        if hasattr(self.franky, "ImpedanceFilterParams"):
+            filters = self.franky.ImpedanceFilterParams(
+                target_pose_time_constant=0.04,
+                q_time_constant=0.01,
+                dq_time_constant=0.01,
+                output_torque_time_constant=0.01,
+            )
         self._tracker = self.franky.CartesianImpedanceTracker(
             self.robot,
-            translational_stiffness=700.0,
-            rotational_stiffness=52.0,
-            translational_error_clip=np.array([0.045, 0.045, 0.045], dtype=np.float64),
-            rotational_error_clip=np.array([0.28, 0.28, 0.28], dtype=np.float64),
+            translational_stiffness=800.0,
+            rotational_stiffness=65.0,
+            translational_error_clip=np.array([0.035, 0.035, 0.035], dtype=np.float64),
+            rotational_error_clip=np.array([0.22, 0.22, 0.22], dtype=np.float64),
             posture_task=posture,
+            lower_joint_limits=self.kin.lower.copy(),
+            upper_joint_limits=self.kin.upper.copy(),
+            max_delta_tau=0.5,
+            filters=filters,
             period=None,  # run_episode(realtime=True) paces exact 20 Hz loop -> zero double-sleep!
+        )
+
+    def _try_reenable_healthy_hand(self, hs) -> bool:
+        """
+        Re-enable ws_rh5dg2 command input ONLY when the serial link is 100% healthy and error-free
+        (connected, fresh angle/error feedback, zero motor errors) after a transient >300ms poll hiccup
+        caused hand_node's `if (!ready()) enabled_ = false` latch to drop.
+        """
+        if self._enable_cli is None or self._SetEnabled is None or hs is None:
+            return False
+        if not (hs.connected and not hs.stale and hs.angle_valid and not any(hs.error_code) and not hs.enabled):
+            return False
+        now_m = time.monotonic()
+        if (now_m - self._last_reenable_mono) < 0.8:
+            return False
+        if not self._enable_cli.service_is_ready():
+            return False
+        self._last_reenable_mono = now_m
+        try:
+            req = self._SetEnabled.Request()
+            req.enabled = True
+            fut = self._enable_cli.call_async(req)
+            t_wait = time.monotonic() + 0.6
+            while not fut.done() and time.monotonic() < t_wait:
+                time.sleep(0.01)
+            res = fut.result() if fut.done() else None
+            if res is not None and getattr(res, "success", False):
+                print("[RealRH5DG2] Auto re-enabled command input on healthy error-free hand link.", flush=True)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _publish_hand_raw(self, raw_vals: np.ndarray) -> None:
+        msg = self._JointCommand()
+        msg.header.stamp = self._node.get_clock().now().to_msg()
+        msg.header.frame_id = f"{self.cfg.side}_hand_base"
+        self._cmd_id += 1
+        msg.command_id = self._cmd_id
+        msg.values = [int(v) for v in raw_vals]
+        self._angle_pub.publish(msg)
+        self._last_hand_raw_cmd = raw_vals.copy()
+        self._last_hand_cmd_mono = time.monotonic()
+
+    def _try_clear_stop_and_enable(self) -> bool:
+        """Clear latched firmware emergency-stop register (1301) if set, then re-enable commands."""
+        cleared = False
+        if self._clear_stop_cli is not None and self._Trigger is not None and self._clear_stop_cli.service_is_ready():
+            try:
+                fut = self._clear_stop_cli.call_async(self._Trigger.Request())
+                t_w = time.monotonic() + 0.6
+                while not fut.done() and time.monotonic() < t_w:
+                    time.sleep(0.01)
+                res = fut.result() if fut.done() else None
+                if res is not None and getattr(res, "success", False):
+                    cleared = True
+                    print(f"[RealRH5DG2] Cleared emergency stop ({res.message}).", flush=True)
+            except Exception:
+                pass
+        time.sleep(0.10)
+        with self._ros_lock:
+            hs = self._hand_state_msg
+        self._last_reenable_mono = 0.0
+        en_ok = self._try_reenable_healthy_hand(hs)
+        return cleared or en_ok
+
+    def prepare_pregrasp_hand_pose(self, timeout_s: float = 3.2) -> None:
+        """
+        Command RH5DG2 to the wide-open pre-grasp posture BEFORE any FR3 arm motion (table_upright mode),
+        and verify via real joint encoders that the fingers actually move into the open posture!
+        Automatically attempts `/clear_stop` + `/set_enabled` once if the hand appears frozen by a prior e-stop.
+        """
+        if self.start_mode != "table_upright":
+            return
+        q_open = self.hand_mapper.clamp_rad(
+            np.array([0.27, 0.27, 0.27, 0.02, 0.27, -0.04, 0.02, 0.02, 0.02, 0.02, 0.94, 0.02, 0.02], dtype=np.float64),
+            margin_rad=0.004,
+        )
+        raw_open, _ = self.hand_mapper.rad_to_raw(q_open, clamp=True)
+        with self._ros_lock:
+            hs0 = self._hand_state_msg
+        q_start = self.hand_mapper.raw_to_rad(hs0.angle_raw) if (hs0 is not None and hs0.angle_valid) else None
+        if q_start is not None and float(np.max(np.abs(q_open - q_start))) < 0.14:
+            self._publish_hand_raw(raw_open)
+            print("[RealRH5DG2] Hand already in wide-open pre-grasp posture.", flush=True)
+            return
+
+        print("[RealRH5DG2] Moving hand to wide-open pre-grasp posture before arm motion...", flush=True)
+        self._publish_hand_raw(raw_open)
+        t0 = time.monotonic()
+        tried_clear = False
+        last_pub = t0
+        while (time.monotonic() - t0) < timeout_s:
+            time.sleep(0.05)
+            with self._ros_lock:
+                hs = self._hand_state_msg
+                fault = self._driver_fault
+            if fault is not None:
+                raise HardwareSafetyError(fault)
+            if hs is None or not hs.angle_valid:
+                continue
+            q_cur = self.hand_mapper.raw_to_rad(hs.angle_raw)
+            err = float(np.max(np.abs(q_open - q_cur)))
+            if err < 0.15:
+                print(f"[RealRH5DG2] Pre-grasp open posture verified (max_err={err:.2f} rad).", flush=True)
+                return
+            elapsed = time.monotonic() - t0
+            if not tried_clear and elapsed >= 0.90:
+                moved = 0.0 if q_start is None else float(np.max(np.abs(q_cur - q_start)))
+                if moved < 0.04:
+                    tried_clear = True
+                    print("[RealRH5DG2] Hand did not move after 0.9s -> attempting clear_stop + set_enabled...", flush=True)
+                    self._try_clear_stop_and_enable()
+                    time.sleep(0.10)
+                    self._publish_hand_raw(raw_open)
+                    last_pub = time.monotonic()
+            elif (time.monotonic() - last_pub) >= 0.45:
+                self._publish_hand_raw(raw_open)
+                last_pub = time.monotonic()
+
+        with self._ros_lock:
+            hs = self._hand_state_msg
+        q_fin = self.hand_mapper.raw_to_rad(hs.angle_raw) if (hs is not None and hs.angle_valid) else np.zeros(13)
+        err_fin = float(np.max(np.abs(q_open - q_fin)))
+        raise HardwareSafetyError(
+            f"RH5DG2 failed to reach wide-open pre-grasp posture before arm motion (max_err={err_fin:.2f} rad, "
+            f"status={getattr(hs, 'status', 'none')!r}). Check hand 24V power / run `/inspire/right/clear_stop` or restart hand_node!"
         )
 
     def wait_until_ready(self, timeout_s: float = 6.0) -> None:
@@ -378,14 +783,21 @@ class RealFR3RH5DG2Backend(RobotBackend):
                 hs_ok = hs is not None and hs.connected and hs.enabled and not hs.stale and hs.angle_valid and not any(hs.error_code)
                 ts_ok = (not self.require_touch) or (ts is not None and ts.valid)
                 tp_ok = (not need_tp) or (self._tp_rgb is not None and self._tp_depth_m is not None)
+            if hs is not None and not hs.enabled:
+                self._try_reenable_healthy_hand(hs)
             if hs_ok and ts_ok and tp_ok:
                 self.configure_hand_defaults()
+                self.prepare_pregrasp_hand_pose()
                 return
             time.sleep(0.05)
         with self._ros_lock:
             hs = self._hand_state_msg
             ts = self._touch_msg
-            hs_detail = "none" if hs is None else f"conn={hs.connected},en={hs.enabled},stale={hs.stale},ang_ok={hs.angle_valid},err={any(hs.error_code)}"
+            hs_detail = (
+                "none"
+                if hs is None
+                else f"conn={hs.connected},en={hs.enabled},stale={hs.stale},ang_ok={hs.angle_valid},err={any(hs.error_code)},status={hs.status!r}"
+            )
             ts_detail = "none" if ts is None else f"valid={ts.valid}"
             rgb_ok = self._tp_rgb is not None
             depth_ok = self._tp_depth_m is not None
@@ -399,17 +811,23 @@ class RealFR3RH5DG2Backend(RobotBackend):
     def tare_empty_hand(self, duration_s: float = 0.8, move_to_weigh_pose: Optional[bool] = None) -> float:
         """
         Sample empty-hand FR3 vertical force (sign-normalized) and store in `cfg.hand_empty_mass_tare_n`.
-        When `auto_approach` is enabled, moves the empty hand to the EXACT inverted `WEIGH_HOVER` joint
-        configuration first so pose-dependent overhang torque from uncalibrated hand/adapter/cable mass
-        cancels out 100% identically during bottle weighing!
+        When `auto_approach` is enabled, moves the empty hand to a pose with the EXACT inverted
+        `WEIGH_HOVER` wrist orientation so overhang torque cancels identically during bottle weighing —
+        while in `table_upright` mode staying HIGH (+0.30 m above tabletop -> all FR3 links & fingers
+        >11 cm ABOVE any standing 22.5 cm bottle so it can NEVER knock the bottle over!).
         """
+        self.set_hud_status("TARE_EMPTY", "sampling empty-hand Fz")
         do_move = self.auto_approach if move_to_weigh_pose is None else bool(move_to_weigh_pose)
         if do_move:
+            z_weigh = self.cfg.plate_top_z_m + self.cfg.nozzle_clearance_m + self.cfg.weigh_lift_z_m
+            # In table_upright mode, keep tare pose HIGH (+0.30 m above table) so FR3 wrist/links stay >= 0.31 m
+            # and NEVER sweep down into a standing 22.5 cm bottle before pickup!
+            z_tare = max(z_weigh, float(self.cfg.pickup_table_z_m) + 0.30) if self.start_mode == "table_upright" else z_weigh
             nozzle_w = np.array(
                 [
                     self.cfg.path_origin_xy_m[0],
                     self.cfg.path_origin_xy_m[1],
-                    self.cfg.plate_top_z_m + self.cfg.nozzle_clearance_m + self.cfg.weigh_lift_z_m,
+                    z_tare,
                 ],
                 dtype=np.float64,
             )
@@ -418,7 +836,16 @@ class RealFR3RH5DG2Backend(RobotBackend):
             if ik_w.success:
                 q_cur = np.asarray(self.robot.state.q, dtype=np.float64)
                 if float(np.max(np.abs(ik_w.q_rad - q_cur))) > 0.03:
-                    print("[RealFR3] Moving empty hand to exact WEIGH_HOVER pose for pose-matched gravity tare...", flush=True)
+                    # If arm currently sits low near the table, lift to safe high scan posture first!
+                    cur_fl_z = float(self.kin.fk_flange(q_cur)[2, 3])
+                    if self.start_mode == "table_upright" and cur_fl_z < float(self.cfg.pickup_table_z_m) + 0.30:
+                        print("[RealFR3] Lifting to safe high scan pose before gravity tare (clearing tabletop bottle)...", flush=True)
+                        self._issued_motion = True
+                        self.robot.move(self.franky.JointMotion(self.franky.JointState(list(self.cfg.fr3_scan_rad))))
+                    print(
+                        f"[RealFR3] Moving empty hand to high bottle-safe WEIGH_HOVER pose (z={z_tare:.2f} m) for gravity tare...",
+                        flush=True,
+                    )
                     self._issued_motion = True
                     self.robot.move(self.franky.JointMotion(self.franky.JointState(ik_w.q_rad.tolist())))
                 time.sleep(0.25)
@@ -430,6 +857,12 @@ class RealFR3RH5DG2Backend(RobotBackend):
             time.sleep(0.02)
         tare_n = float(np.median(samples))
         self.cfg.hand_empty_mass_tare_n = tare_n
+        if abs(tare_n) > 1.5:
+            print(
+                f"[WARN] Empty-hand FR3 vertical force residual is {tare_n:+.2f} N (>1.5 N). "
+                "Please verify End-Effector Mass & CoM in Franka Desk (Settings -> End Effector) to prevent gravity sag in torque/impedance mode!",
+                flush=True,
+            )
         return tare_n
 
     def move_to_start_pose_safely(self) -> None:
@@ -458,6 +891,7 @@ class RealFR3RH5DG2Backend(RobotBackend):
                 f"Pass --auto-approach after confirming clear workspace, or jog FR3 near {np.round(q_target, 3).tolist()}."
             )
         print(f"[RealFR3] Slowly moving to {label} (gap={gap:.3f} rad, dynamics={self.cfg.fr3_relative_dynamics})...", flush=True)
+        self.set_hud_status("MOVE_START_POSE", label)
         motion = self.franky.JointMotion(self.franky.JointState(q_target.tolist()))
         self._issued_motion = True
         self.robot.move(motion)  # blocking slow move to start
@@ -522,7 +956,10 @@ class RealFR3RH5DG2Backend(RobotBackend):
         if cam_w is None and self.enable_third_person_camera and tp_rgb is not None and self._prev_nozzle_base is not None:
             dxy = nozzle_base[:2] - self._prev_nozzle_base[:2]
             if float(np.linalg.norm(dxy)) > 0.0005 and (nozzle_base[2] - self.cfg.plate_top_z_m) < 0.035:
-                w_est = self.tp_detector.estimate_bead_width_from_rgb(tp_rgb, nozzle_base[:2], dxy)
+                # Sample 18 mm behind nozzle (unoccluded for -X -> -Y front-camera view) with wider ±12 mm center tolerance!
+                w_est = self.tp_detector.estimate_bead_width_from_rgb(
+                    tp_rgb, nozzle_base[:2], dxy, trail_back_m=0.018, cross_half_m=0.024, center_tol_m=0.012
+                )
                 if w_est is not None:
                     self._rgb_w_hist.append(float(w_est))
                     if len(self._rgb_w_hist) > 3:
@@ -539,14 +976,29 @@ class RealFR3RH5DG2Backend(RobotBackend):
             and hs_age <= self.max_state_age_s
             and not any(hs.error_code)
         )
+        if not hand_ok and hs is not None and not hs.enabled and hs_age <= self.max_state_age_s:
+            if self._try_reenable_healthy_hand(hs):
+                time.sleep(0.06)
+                with self._ros_lock:
+                    hs = self._hand_state_msg
+                    hs_age = time.monotonic() - self._hand_state_mono if hs is not None else 1e9
+                hand_ok = (
+                    hs is not None
+                    and hs.connected
+                    and hs.enabled
+                    and not hs.stale
+                    and hs.angle_valid
+                    and hs_age <= self.max_state_age_s
+                    and not any(hs.error_code)
+                )
         if not hand_ok:
             raise HardwareSafetyError(
                 f"RH5DG2 feedback invalid/stale (age={hs_age:.2f}s, status={getattr(hs, 'status', 'none')})"
             )
         q_hand_rad = self.hand_mapper.raw_to_rad(hs.angle_raw)
 
-        # Real RH5DG2 serial polls touch at ~1.0 Hz (right.yaml); allow up to 2.5 s before tripping stale-touch!
-        touch_ok = ts is not None and ts.valid and ts_age <= max(self.max_state_age_s, 2.5)
+        # Real RH5DG2 serial polls touch at ~1.0 Hz (right.yaml); with ACK=32 angle readbacks allow up to 4.5 s!
+        touch_ok = ts is not None and ts.valid and ts_age <= max(self.max_state_age_s, 4.5)
         if touch_ok:
             fn_5 = np.asarray(ts.normal_force_n, dtype=np.float64)
             ft_5 = np.asarray(ts.tangential_force_n, dtype=np.float64)
@@ -592,14 +1044,17 @@ class RealFR3RH5DG2Backend(RobotBackend):
 
         # 2. Send FR3 motion via franky
         if self.fr3_control_mode == "cartesian_impedance":
-            self._ensure_impedance_tracker()
-            assert self._tracker is not None
-            T_flange = action.target_flange_T if action.target_flange_T is not None else self.kin.fk_flange(q_tgt)
-            T_ee_tgt = T_flange @ self._F_T_EE
-            self._tracker.set_target(to_franky_affine(T_ee_tgt))
-            if self._tracker.tick() is None:
-                raise HardwareSafetyError("FR3 CartesianImpedanceTracker lost control during tick.")
-            self._issued_motion = True
+            # Stay in FR3's rigid internal hold while parked motionless (e.g. SCAN_DETECT / before Step-Confirm)
+            if self._tracker is not None or gap >= 0.012:
+                self._ensure_impedance_tracker()
+                assert self._tracker is not None
+                T_flange = action.target_flange_T if action.target_flange_T is not None else self.kin.fk_flange(q_tgt)
+                T_ee_tgt = T_flange @ self._F_T_EE
+                self._tracker.set_target(to_franky_affine(T_ee_tgt))
+                self._tracker.set_gains(posture_target=q_tgt)
+                if self._tracker.tick() is None:
+                    raise HardwareSafetyError("FR3 CartesianImpedanceTracker lost control during tick.")
+                self._issued_motion = True
         elif self.fr3_control_mode == "cartesian":
             if self._issued_motion:
                 self.robot.poll_motion()
@@ -617,36 +1072,83 @@ class RealFR3RH5DG2Backend(RobotBackend):
                 self.robot.move(motion, asynchronous=True)
                 self._last_arm_q_goal = q_tgt.copy()
 
-        # 3. Publish RH5DG2 13-channel angle_set (strictly hardware-clamped int16 in 0.1 deg)
+        # 3. Publish RH5DG2 13-channel angle_set (adaptive rate: full 20 Hz / 0.1 deg in ws_rh5dg2 chunked block-read mode,
+        #    automatically throttled to ~5.5 Hz only if serial_read_mode fell back to legacy per-register 1 Hz polling!)
         raw_vals, _ = self.hand_mapper.rad_to_raw(
             action.q_hand_target_rad, skip_mask=action.hand_skip_mask, clamp=True
         )
-        msg = self._JointCommand()
-        stamp = self._node.get_clock().now()
-        msg.header.stamp = stamp.to_msg()
-        msg.header.frame_id = f"{self.cfg.side}_hand_base"
-        self._cmd_id += 1
-        msg.command_id = self._cmd_id
-        msg.values = [int(v) for v in raw_vals]
-        self._angle_pub.publish(msg)
+        now_cmd = time.monotonic()
+        with self._ros_lock:
+            fast_block_bus = self._touch_dt_ema_s <= 0.25  # >= 4 Hz live touch (30 Hz in chunked block mode)
+        min_raw_delta = 1 if fast_block_bus else 2
+        min_cmd_dt = 0.045 if fast_block_bus else 0.18
+        with self._ros_lock:
+            hs_now = self._hand_state_msg
+        stale_hand_err = False
+        if hs_now is not None and hs_now.angle_valid and (now_cmd - self._last_hand_cmd_mono) >= 0.65:
+            q_now_h = self.hand_mapper.raw_to_rad(hs_now.angle_raw)
+            stale_hand_err = float(np.max(np.abs(action.q_hand_target_rad - q_now_h))) > 0.18
+        need_hand_send = (
+            self._last_hand_raw_cmd is None
+            or stale_hand_err
+            or (
+                int(np.max(np.abs(raw_vals - self._last_hand_raw_cmd))) >= min_raw_delta
+                and (now_cmd - self._last_hand_cmd_mono) >= min_cmd_dt
+            )
+        )
+        if need_hand_send:
+            self._publish_hand_raw(raw_vals)
 
     def stop(self) -> None:
         # Stop FR3 arm gracefully (keep hand holding bottle — NEVER drop bottle on arm stop!)
         try:
             if self._tracker is not None and self._tracker.is_running:
-                self._tracker.stop()
+                try:
+                    # Freeze pose briefly under stiff impedance before short high-damping handoff so uncalibrated payload never sags!
+                    self._tracker.set_target(self.robot.current_pose.end_effector_pose)
+                    self._tracker.set_gains(posture_target=np.asarray(self.robot.state.q, dtype=np.float64))
+                    time.sleep(0.08)
+                except Exception:
+                    pass
+                stop_motion = None
+                if hasattr(self.franky, "TorqueStopMotion"):
+                    stop_motion = self.franky.TorqueStopMotion(
+                        damping=np.array([25.0, 25.0, 25.0, 25.0, 15.0, 15.0, 8.0], dtype=np.float64),
+                        ramp_duration=0.06,
+                        max_duration=0.18,
+                    )
+                self._tracker.stop(stop_motion=stop_motion)
             elif self._issued_motion:
                 try:
-                    if self.robot.poll_motion():
+                    # poll_motion() returns True when NO motion is running; stop only while a motion IS active!
+                    if not self.robot.poll_motion():
                         self.robot.move(self.franky.JointStopMotion(), asynchronous=True)
                         if not self.robot.join_motion(timeout=1.0):
                             self.robot.stop()
                 except Exception:
                     self.robot.stop()
         finally:
-            self._stop_ros.set()
+            if getattr(self, "_video_recorder", None) is not None:
+                try:
+                    self._video_recorder.stop()
+                except Exception:
+                    pass
+                self._video_recorder = None
+            if hasattr(self, "_stop_ros"):
+                self._stop_ros.set()
+            if hasattr(self, "_ros_thread") and self._ros_thread.is_alive():
+                self._ros_thread.join(timeout=1.5)
             if hasattr(self, "_node"):
-                self._node.destroy_node()
+                try:
+                    self._node.destroy_node()
+                except Exception:
+                    pass
+            if hasattr(self, "_rclpy"):
+                try:
+                    if self._rclpy.ok():
+                        self._rclpy.shutdown()
+                except Exception:
+                    pass
             self._lock_file.release()
 
 

@@ -36,8 +36,23 @@ import numpy as np
 from .config import DEFAULT_WORKCELL_CONFIG, WorkcellConfig
 from .fr3_rh5dg2_scene import DomainRandomizationConfig, MuJoCoFR3RH5DG2Backend
 from .policies import PickAndCoatBottlePolicy, Sim2RealBottlePolicy
-from .real_backend import DryRunHardwareBackend, HardwareSafetyError, RealFR3RH5DG2Backend
-from .robot_interface import RH5DG2JointMapper
+from .primer_applicator_scene import (
+    MuJoCoFR3PaxiniPrimerBackend,
+    PrimerDomainRandomizationConfig,
+)
+from .primer_policies import (
+    DirectContactPrimerPolicy,
+    PickAndPrimePolicy,
+    compute_primer_metrics,
+    run_primer_episode,
+)
+from .real_backend import (
+    DryRunHardwareBackend,
+    HardwareSafetyError,
+    RealFR3PaxiniH15Backend,
+    RealFR3RH5DG2Backend,
+)
+from .robot_interface import RH5DG2JointMapper, create_hand_mapper
 from .third_person_perception import render_detection_overlay
 
 
@@ -68,7 +83,7 @@ def run_episode(
 ) -> Dict[str, np.ndarray]:
     """Execute one complete episode (either full autonomous pick-flip-weigh-coat-return or in-hand coat)."""
     dt = 1.0 / float(cfg.policy_hz)
-    mapper = RH5DG2JointMapper(cfg.side)
+    mapper = create_hand_mapper(cfg)
     policy.reset(init_fill_prior=init_fill_prior)
     obs = backend.get_observation()
     confirmed_phases: set[str] = set()
@@ -273,9 +288,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--config", type=Path, default=DEFAULT_WORKCELL_CONFIG)
     parser.add_argument(
         "--policy",
-        choices=("sim2real_neural", "physics_adaptive", "reactive_tactile", "open_loop"),
+        choices=("sim2real_neural", "tactile_blind", "physics_adaptive", "reactive_tactile", "open_loop", "position_only", "wrist_only"),
         default="sim2real_neural",
     )
+    parser.add_argument("--variable-width", action="store_true", help="Scene 1 variable target bead-width step profile (4.8->8.2->4.8 mm)")
     parser.add_argument("--checkpoint", type=str, default=None, help="Path to trained .pt policy checkpoint")
     parser.add_argument("--no-camera", action="store_true", help="Disable delayed overhead camera adaptation (tactile + weighing only)")
     parser.add_argument("--no-third-person-camera", action="store_true", help="Disable RealSense third-person RGB-D subscription (use with --start-mode in_hand)")
@@ -292,6 +308,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--wall-stiffness", type=float, default=1.0, help="Simulated wall stiffness multiplier (0.6..2.0)")
     parser.add_argument("--bottle-xy", type=float, nargs=2, default=None, metavar=("X", "Y"), help="Simulated tabletop bottle XY (m)")
     parser.add_argument("--bottle-yaw", type=float, default=None, help="Simulated tabletop bottle yaw (rad)")
+    parser.add_argument("--plate-z-offset", type=float, default=0.0, help="Scene 2/3 simulated workpiece plate Z height offset (m)")
+    parser.add_argument("--plate-pitch", type=float, default=0.0, help="Scene 2/3 simulated workpiece plate pitch (deg)")
+    parser.add_argument("--plate-roll", type=float, default=0.0, help="Scene 2/3 simulated workpiece plate cross-slope roll (deg)")
     parser.add_argument("--dr", action="store_true", help="Enable sensor noise/bias/latency + coarse camera extrinsic noise in sim mode")
     parser.add_argument("--view", action="store_true", help="Launch live interactive 3D MuJoCo viewer (--mode sim)")
 
@@ -307,6 +326,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--auto-approach", action="store_true", help="Allow slow supervised move to start/scan pose on live FR3")
     parser.add_argument("--tare-empty", action="store_true", help="Sample empty-hand FR3 wrench tare before pickup/insert")
     parser.add_argument("--camera-width-topic", type=str, default="/bottle_vision/bead_width_mm")
+    parser.add_argument("--paxini-port", type=str, default=None, help="Override PaXini DexH15 USB/Modbus port (e.g. /dev/ttyACM0)")
+    parser.add_argument("--paxini-camera-port", type=str, default=None, help="Override PaXini DexH15 built-in palm camera node (e.g. /dev/video0; '' disables)")
+    parser.add_argument(
+        "--paxini-tactile-mode",
+        choices=("resultant_plus_press", "all_distributed", "resultant_only"),
+        default=None,
+        help="PaXini DexH15 tactile readout mode (default: resultant_plus_press = Mode 1 + Mode 3 @ ~820 Hz)",
+    )
+    parser.add_argument("--paxini-init-home", action="store_true", help="Run DexH15 power-on initMotorPosition() homing on connect")
+    parser.add_argument("--paxini-calibrate-tactile", action="store_true", help="Run DexH15 empty-hand calibrateSensor() zeroing on connect")
+    parser.add_argument("--no-palm-ibvs", action="store_true", help="Disable DexH15 built-in palm-camera IBVS visual servoing")
+    parser.add_argument("--no-grasp-refine", action="store_true", help="Disable learned visuo-tactile grasp audit & bounded micro-adjustment")
     parser.add_argument("--record", type=Path, default=None, help="Save full episode telemetry (.npz) for replay / real-to-sim calibration")
     parser.add_argument("--record-video", type=Path, default=None, help="Record HUD-annotated third-person RealSense camera video (.mp4) during live run")
 
@@ -314,13 +345,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     cfg = WorkcellConfig.load(args.config)
     if args.dynamics is not None:
         cfg.fr3_relative_dynamics = float(args.dynamics)
+    if args.paxini_port is not None:
+        cfg.paxini_port = str(args.paxini_port)
+    if args.paxini_camera_port is not None:
+        cfg.paxini_camera_port = str(args.paxini_camera_port)
+    if args.paxini_tactile_mode is not None:
+        cfg.paxini_tactile_mode = str(args.paxini_tactile_mode)
+    if args.no_palm_ibvs:
+        cfg.enable_palm_ibvs = False
+    if args.no_grasp_refine:
+        cfg.enable_contact_audit_regrasp = False
+
+    is_primer = getattr(cfg, "task_type", "squeeze_500ml") in ("sponge_valve_50ml", "felt_chisel_120ml")
 
     if args.max_steps is not None:
         max_steps = int(args.max_steps)
     elif args.start_mode == "table_upright":
-        max_steps = 640 if args.return_bottle else 480
+        max_steps = (680 if is_primer else 640) if args.return_bottle else (520 if is_primer else 480)
     else:
-        max_steps = 260
+        max_steps = 220 if is_primer else 260
     if args.mode == "live" and args.max_steps is None and cfg.fr3_relative_dynamics < 0.22:
         # Scale live step budget automatically for slow cautious `--dynamics` (e.g. 0.05 -> ~4.4x longer moves)
         dyn_scale = min(6.0, 0.22 / max(0.03, float(cfg.fr3_relative_dynamics)))
@@ -329,26 +372,46 @@ def main(argv: Optional[List[str]] = None) -> int:
     backend = None
     try:
         if args.mode == "sim":
-            backend = MuJoCoFR3RH5DG2Backend(
-                cfg=cfg,
-                fill_ratio=args.fill,
-                viscosity_scale=args.viscosity,
-                wall_stiffness_scale=args.wall_stiffness,
-                dr_cfg=DomainRandomizationConfig(enabled=args.dr),
-                enable_camera=not args.no_camera,
-                update_visuals=True,
-                start_mode=args.start_mode,
-                bottle_pickup_xy=args.bottle_xy,
-            )
-            if args.bottle_yaw is not None or args.bottle_xy is not None:
-                backend.reset(
+            if is_primer:
+                backend = MuJoCoFR3PaxiniPrimerBackend(
+                    cfg=cfg,
+                    dr_cfg=PrimerDomainRandomizationConfig(
+                        enabled=args.dr,
+                        plate_z_offset_m=args.plate_z_offset,
+                        plate_pitch_deg=args.plate_pitch,
+                        plate_roll_deg=args.plate_roll,
+                    ),
+                    update_visuals=True,
+                    start_mode=args.start_mode,
+                    bottle_pickup_xy=args.bottle_xy,
+                )
+                if args.bottle_yaw is not None or args.bottle_xy is not None:
+                    backend.reset(
+                        start_mode=args.start_mode,
+                        bottle_pickup_xy=args.bottle_xy,
+                        bottle_yaw_rad=args.bottle_yaw,
+                    )
+            else:
+                backend = MuJoCoFR3RH5DG2Backend(
+                    cfg=cfg,
                     fill_ratio=args.fill,
                     viscosity_scale=args.viscosity,
                     wall_stiffness_scale=args.wall_stiffness,
+                    dr_cfg=DomainRandomizationConfig(enabled=args.dr),
+                    enable_camera=not args.no_camera,
+                    update_visuals=True,
                     start_mode=args.start_mode,
                     bottle_pickup_xy=args.bottle_xy,
-                    bottle_yaw_rad=args.bottle_yaw,
                 )
+                if args.bottle_yaw is not None or args.bottle_xy is not None:
+                    backend.reset(
+                        fill_ratio=args.fill,
+                        viscosity_scale=args.viscosity,
+                        wall_stiffness_scale=args.wall_stiffness,
+                        start_mode=args.start_mode,
+                        bottle_pickup_xy=args.bottle_xy,
+                        bottle_yaw_rad=args.bottle_yaw,
+                    )
             if args.save_detect_overlay is not None and args.start_mode == "table_upright":
                 from PIL import Image
 
@@ -370,23 +433,43 @@ def main(argv: Optional[List[str]] = None) -> int:
                 bottle_yaw_rad=args.bottle_yaw,
                 enable_dr=True,
                 save_detect_overlay=args.save_detect_overlay,
+                plate_z_offset_m=args.plate_z_offset,
+                plate_pitch_deg=args.plate_pitch,
+                plate_roll_deg=args.plate_roll,
             )
             kin = backend.kin
         else:
             if not args.fr3_ip:
                 parser.error("--mode live requires --fr3-ip <FR3_FCI_IP>")
-            enable_tp_cam = (not args.no_third_person_camera) and (args.start_mode == "table_upright" or not args.no_camera)
-            backend = RealFR3RH5DG2Backend(
-                cfg=cfg,
-                fr3_ip=args.fr3_ip,
-                fr3_control_mode=args.fr3_control_mode,
-                start_mode=args.start_mode,
-                camera_width_topic=None if args.no_camera else args.camera_width_topic,
-                enable_third_person_camera=enable_tp_cam,
-                save_detect_overlay=args.save_detect_overlay,
-                record_video=args.record_video,
-                auto_approach=args.auto_approach,
+            enable_tp_cam = (not args.no_third_person_camera) and (
+                args.start_mode == "table_upright" or (not args.no_camera and not is_primer)
             )
+            if getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15":
+                backend = RealFR3PaxiniH15Backend(
+                    cfg=cfg,
+                    fr3_ip=args.fr3_ip,
+                    fr3_control_mode=args.fr3_control_mode,
+                    start_mode=args.start_mode,
+                    camera_width_topic=None if (args.no_camera or is_primer) else args.camera_width_topic,
+                    enable_third_person_camera=enable_tp_cam,
+                    save_detect_overlay=args.save_detect_overlay,
+                    record_video=args.record_video,
+                    auto_approach=args.auto_approach,
+                    init_motor_home=args.paxini_init_home,
+                    calibrate_tactile_on_connect=args.paxini_calibrate_tactile,
+                )
+            else:
+                backend = RealFR3RH5DG2Backend(
+                    cfg=cfg,
+                    fr3_ip=args.fr3_ip,
+                    fr3_control_mode=args.fr3_control_mode,
+                    start_mode=args.start_mode,
+                    camera_width_topic=None if args.no_camera else args.camera_width_topic,
+                    enable_third_person_camera=enable_tp_cam,
+                    save_detect_overlay=args.save_detect_overlay,
+                    record_video=args.record_video,
+                    auto_approach=args.auto_approach,
+                )
             backend.wait_until_ready(timeout_s=8.0)
             if args.step_confirm and (args.tare_empty or args.auto_approach):
                 backend.set_hud_status("WAIT_CONFIRM -> STARTUP", "high-altitude tare + scan pose")
@@ -412,7 +495,29 @@ def main(argv: Optional[List[str]] = None) -> int:
             kin = backend.kin
 
         hover_z = 0.040 if args.hover_dry_test else 0.0
-        if args.start_mode == "table_upright":
+        eff_enable_cam = (not args.no_camera) and (args.policy not in ("tactile_blind", "position_only"))
+        if is_primer:
+            primer_mode = (
+                args.policy
+                if args.policy in ("position_only", "wrist_only")
+                else ("position_only" if args.policy == "open_loop" else "tactile_closed_loop")
+            )
+            if args.start_mode == "table_upright":
+                policy = PickAndPrimePolicy(
+                    cfg=cfg,
+                    kin=kin,
+                    coat_mode=primer_mode,
+                    return_bottle_after_coat=args.return_bottle,
+                    hover_dry_test_z_m=hover_z,
+                )
+            else:
+                policy = DirectContactPrimerPolicy(
+                    cfg=cfg,
+                    kin=kin,
+                    mode=primer_mode,
+                    hover_dry_test_z_m=hover_z,
+                )
+        elif args.start_mode == "table_upright":
             policy = PickAndCoatBottlePolicy(
                 cfg=cfg,
                 kin=kin,
@@ -420,9 +525,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 checkpoint_path=args.checkpoint,
                 device="cpu",
                 enable_weighing=not args.no_weighing,
-                enable_camera_adapt=not args.no_camera,
+                enable_camera_adapt=eff_enable_cam,
                 return_bottle_after_coat=args.return_bottle,
                 hover_dry_test_z_m=hover_z,
+                variable_width_profile=args.variable_width,
             )
         else:
             policy = Sim2RealBottlePolicy(
@@ -432,19 +538,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 checkpoint_path=args.checkpoint,
                 device="cpu",
                 enable_weighing=not args.no_weighing,
-                enable_camera_adapt=not args.no_camera,
+                enable_camera_adapt=eff_enable_cam,
                 hover_dry_test_z_m=hover_z,
+                variable_width_profile=args.variable_width,
             )
 
         if args.hover_dry_test:
             print(
-                "[Hover-Dry-Test] SAFE AIR REHEARSAL ENABLED: nozzle hovers +40 mm above plate, ZERO bottle squeezing!",
+                "[Hover-Dry-Test] SAFE AIR REHEARSAL ENABLED: tip hovers +40 mm above plate, ZERO contact/squeezing!",
                 flush=True,
             )
         print(
-            f"[Deploy] mode={args.mode} | start_mode={args.start_mode} | policy={policy.mode} | rate={cfg.policy_hz:.0f} Hz | "
-            f"camera_adapt={not args.no_camera} | weighing={not args.no_weighing} | return_bottle={args.return_bottle} | "
-            f"hover_dry_test={args.hover_dry_test} | step_confirm={args.step_confirm}",
+            f"[Deploy] task={cfg.task_type} | mode={args.mode} | start_mode={args.start_mode} | policy={policy.mode} | "
+            f"rate={cfg.policy_hz:.0f} Hz | return_bottle={args.return_bottle} | hover_dry_test={args.hover_dry_test}",
             flush=True,
         )
 
@@ -452,73 +558,105 @@ def main(argv: Optional[List[str]] = None) -> int:
             from mujoco import viewer as mj_viewer
 
             with mj_viewer.launch_passive(backend.model, backend.data) as viewer:
-                viewer.cam.lookat[:] = [0.54, -0.10, 0.16]
-                viewer.cam.distance = 1.15
+                viewer.cam.lookat[:] = [0.54, -0.06 if is_primer else -0.10, 0.16]
+                viewer.cam.distance = 1.05 if is_primer else 1.15
                 viewer.cam.azimuth = 132
                 viewer.cam.elevation = -24
+                if is_primer:
+                    logs = run_primer_episode(
+                        backend,
+                        policy,
+                        cfg,
+                        max_steps=max_steps,
+                        viewer=viewer,
+                        realtime=True,
+                        verbose=True,
+                    )
+                else:
+                    logs = run_episode(
+                        backend,
+                        policy,
+                        cfg,
+                        max_steps=max_steps,
+                        init_fill_prior=args.init_fill,
+                        realtime=True,
+                        viewer=viewer,
+                        verbose=True,
+                        step_confirm=args.step_confirm,
+                    )
+                # Hold final view briefly so user can inspect finished bead/stripe
+                t_end = time.perf_counter() + 2.5
+                while viewer.is_running() and time.perf_counter() < t_end:
+                    viewer.sync()
+                    time.sleep(0.02)
+        else:
+            if is_primer:
+                logs = run_primer_episode(
+                    backend,
+                    policy,
+                    cfg,
+                    max_steps=max_steps,
+                    realtime=(args.mode == "live"),
+                    verbose=True,
+                )
+            else:
                 logs = run_episode(
                     backend,
                     policy,
                     cfg,
                     max_steps=max_steps,
                     init_fill_prior=args.init_fill,
-                    realtime=True,
-                    viewer=viewer,
+                    realtime=(args.mode == "live"),
                     verbose=True,
                     step_confirm=args.step_confirm,
                 )
-                # Hold final view briefly so user can inspect finished bead
-                t_end = time.perf_counter() + 2.5
-                while viewer.is_running() and time.perf_counter() < t_end:
-                    viewer.sync()
-                    time.sleep(0.02)
-        else:
-            logs = run_episode(
-                backend,
-                policy,
-                cfg,
-                max_steps=max_steps,
-                init_fill_prior=args.init_fill,
-                realtime=(args.mode == "live"),
-                verbose=True,
-                step_confirm=args.step_confirm,
-            )
 
         # Print episode summary
-        if isinstance(policy, PickAndCoatBottlePolicy):
+        if isinstance(policy, (PickAndCoatBottlePolicy, PickAndPrimePolicy)):
             print(
                 f"[Pickup] Detected Bottle XY=({policy.detected_xy[0]*1000:.1f}, {policy.detected_xy[1]*1000:.1f}) mm | "
                 f"Upright={policy.detected_upright} | Tactile Grasp Verified={policy.grasp_verified}"
             )
-        phases = logs["phase"]
-        act_mask = (phases == "COAT_ACTIVE") & (logs["arm_speed_m_s"] > 0.002)
-        if np.any(act_mask) and not np.all(np.isnan(logs["true_bead_width_mm"][act_mask])):
-            w = logs["true_bead_width_mm"][act_mask]
-            mae = float(np.mean(np.abs(w - cfg.target_bead_width_mm)))
-            pass_r = float(100.0 * np.mean(np.abs(w - cfg.target_bead_width_mm) <= 0.20 * cfg.target_bead_width_mm))
-            post_mask = phases == "SUCKBACK_LIFT"
-            drool_ul = float(
-                np.sum(logs["true_flow_ml_s"][post_mask]) * (1.0 / cfg.policy_hz) * 1000.0
-                + (logs["true_pending_drool_ml"][-1] if len(logs["true_pending_drool_ml"]) else 0.0) * 1000.0
+        if is_primer:
+            pm = compute_primer_metrics(logs, cfg)
+            print(
+                f"[Primer Summary] Task={cfg.task_type} | Wet={pm['wet_coverage_pct']:.1f}% | "
+                f"Dry={pm['dry_skip_pct']:.1f}% | Crush={pm['crush_overflow_pct']:.1f}% | "
+                f"MeanF={pm['mean_force_n']:.2f}N (Target {cfg.target_contact_force_n:.1f}N, MAE={pm['force_mae_n']:.2f}N) | "
+                f"BothEdges={pm['both_edges_contact_pct']:.1f}% | Width={pm['mean_stripe_width_mm']:.1f}mm | "
+                f"Sat={pm['mean_felt_saturation']:.2f}"
             )
-            coat_tilt_deg = float(np.nanmax(logs["true_rel_tilt_deg"][act_mask]))
-            if args.hover_dry_test:
-                min_clr_mm = float(np.nanmin(logs["true_nozzle_pos_m"][act_mask, 2] - cfg.plate_top_z_m) * 1000.0)
-                print(
-                    f"[Hover-Dry-Test Summary] Air rehearsal complete! Min Nozzle Clearance={min_clr_mm:.1f} mm | "
-                    f"Max Dispensed Width={float(np.nanmax(w)):.2f} mm | End Drool={drool_ul:.1f} uL | "
-                    f"Coat Max Rel Tilt={coat_tilt_deg:.1f} deg | Weighing Init Fill={policy.est_fill_init*100:.1f}%"
+        else:
+            phases = logs["phase"]
+            act_mask = (phases == "COAT_ACTIVE") & (logs["arm_speed_m_s"] > 0.002)
+            if np.any(act_mask) and not np.all(np.isnan(logs["true_bead_width_mm"][act_mask])):
+                w = logs["true_bead_width_mm"][act_mask]
+                mae = float(np.mean(np.abs(w - cfg.target_bead_width_mm)))
+                pass_r = float(100.0 * np.mean(np.abs(w - cfg.target_bead_width_mm) <= 0.20 * cfg.target_bead_width_mm))
+                post_mask = phases == "SUCKBACK_LIFT"
+                drool_ul = float(
+                    np.sum(logs["true_flow_ml_s"][post_mask]) * (1.0 / cfg.policy_hz) * 1000.0
+                    + (logs["true_pending_drool_ml"][-1] if len(logs["true_pending_drool_ml"]) else 0.0) * 1000.0
                 )
-            else:
-                print(
-                    f"[Summary] MAE={mae:.2f} mm | ±20% Pass={pass_r:.1f}% | "
-                    f"End Drool={drool_ul:.1f} uL | Coat Max Rel Tilt={coat_tilt_deg:.1f} deg | "
-                    f"Weighing Init Fill={policy.est_fill_init*100:.1f}%"
-                )
+                coat_tilt_deg = float(np.nanmax(logs["true_rel_tilt_deg"][act_mask]))
+                if args.hover_dry_test:
+                    min_clr_mm = float(np.nanmin(logs["true_nozzle_pos_m"][act_mask, 2] - cfg.plate_top_z_m) * 1000.0)
+                    print(
+                        f"[Hover-Dry-Test Summary] Air rehearsal complete! Min Nozzle Clearance={min_clr_mm:.1f} mm | "
+                        f"Max Dispensed Width={float(np.nanmax(w)):.2f} mm | End Drool={drool_ul:.1f} uL | "
+                        f"Coat Max Rel Tilt={coat_tilt_deg:.1f} deg | Weighing Init Fill={policy.est_fill_init*100:.1f}%"
+                    )
+                else:
+                    print(
+                        f"[Summary] MAE={mae:.2f} mm | ±20% Pass={pass_r:.1f}% | "
+                        f"End Drool={drool_ul:.1f} uL | Coat Max Rel Tilt={coat_tilt_deg:.1f} deg | "
+                        f"Weighing Init Fill={policy.est_fill_init*100:.1f}%"
+                    )
         if isinstance(backend, DryRunHardwareBackend):
+            hand_lbl = "PaXini GMH15-E" if getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15" else "RH5DG2"
             print(
                 f"[Dry-Run Contract Check] ticks={backend.step_count} | franky.Affine verified={backend.affines_verified} | "
-                f"RH5DG2 clamped_channels={backend.clamped_count} (expect 0!)"
+                f"{hand_lbl} clamped_channels={backend.clamped_count} (expect 0!)"
             )
 
         if args.record is not None:

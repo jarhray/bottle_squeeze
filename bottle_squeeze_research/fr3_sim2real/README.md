@@ -171,6 +171,7 @@ CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python
 ```
 
 ### 工程报告与可视化成果
+- **帕西尼 PaXini DexH15 (GMH15-E) 全栈迁移、防抓取偏姿掌心视觉伺服与跨灵巧手对比报告**：[`PAXINI_H15_SIM2REAL_REPORT.md`](PAXINI_H15_SIM2REAL_REPORT.md)
 - **Sim-to-Real 四代鲁棒性演进与 48 组未见多因子并发泛化完整报告**：[`SIM2REAL_ROBUSTNESS_REPORT.md`](SIM2REAL_ROBUSTNESS_REPORT.md)
 - **24 项极限压测四代演进 + 48 组未见多因子泛化对比看板（v1 → v4）**：[`results/fig_sim2real_robustness_comparison.png`](results/fig_sim2real_robustness_comparison.png)
 - **4 项典型极限随机场景实拍分镜与高清双视角连播视频**：[`results/fig_sim2real_ood_storyboard.png`](results/fig_sim2real_ood_storyboard.png)、[`results/fr3_sim2real_ood_showcase.mp4`](results/fr3_sim2real_ood_showcase.mp4)
@@ -178,3 +179,81 @@ CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python
 - 全自主 8 阶段实拍分镜图：[`results/fig_fr3_pick_and_coat_storyboard.png`](results/fig_fr3_pick_and_coat_storyboard.png)
 - 涂覆闭环定量评测总表：[`results/fig_fr3_sim2real_benchmark.png`](results/fig_fr3_sim2real_benchmark.png)
 - 手持涂覆 6 阶段分镜与视频：[`results/fig_fr3_sim2real_storyboard.png`](results/fig_fr3_sim2real_storyboard.png)、[`results/fr3_rh5dg2_sim2real_demo.mp4`](results/fr3_rh5dg2_sim2real_demo.mp4)
+
+---
+
+## 帕西尼 PaXini DexH15 (GMH15-E) 灵巧手与防抓取姿态偏差闭环栈
+
+本目录同时原生支持 **Franka FR3 + PaXini GMH15 / DexH15 (Hardware Version E, 右手, 7 电机欠驱动 / 15 磁编关节 / 5×327 触觉测元 / 内置掌心 UVC 相机)**，与原有因时 `RH5DG2` 配置与权重完全隔离：
+
+- **独立配置与权重**：[`workcell_config_paxini_h15.json`](workcell_config_paxini_h15.json)、[`checkpoints/sim2real_tactile_policy_paxini_h15.pt`](checkpoints/sim2real_tactile_policy_paxini_h15.pt)、[`checkpoints/grasp_refinement_paxini_h15.pt`](checkpoints/grasp_refinement_paxini_h15.pt)
+- **防抓取偏姿与触觉盲区三层闭环**：
+  1. **内置掌心相机眼在手视觉伺服**（[`palm_camera_servoing.py`](palm_camera_servoing.py)）：接触前在自由空间基于实测正运动学参考 + 透视深度解耦直接消除 `±28 mm` 横向与 `±20 mm` 垂向偏置；
+  2. **跨模态学习抓取质量审计与 3D 残差修正**（[`grasp_refinement.py`](grasp_refinement.py)，`GraspRefinementNet`）：融合 15 路磁编关节、7 路电机滞后、5 指尖三轴力与 327 测元 CoP、FR3 腕部六维力及可选掌心 IBVS（共 48 维真实观测量），**显式容忍 1–2 根手指无触觉读数、绝不使用脆弱的“五指全有触觉”死锁规则**，且强制限制最多调整 2 次（`IN_CAGE_NUDGE` / `RETREAT_REAPPROACH`）；
+  3. **真实 PaXini SDK v3.9.0 严格对齐硬件后端**（[`real_backend.py`](real_backend.py) 中的 `PaxiniDexH15Client` + `RealFR3PaxiniH15Backend`）：默认采用与仿真 URDF `*_tactile_link_0` 1:1 严格对齐的 **模式 1（`getFingerResultantForce`）+ 模式 3（`getPressPositionForce`）高频触觉管线（`~820 Hz` USB）**，支持 `--paxini-tactile-mode` 切换并配套真机一键标定工具 [`calibrate_paxini_tactile.py`](calibrate_paxini_tactile.py)。
+
+```bash
+# 0. 上真机前 10 秒核验/标定 PaXini 模式 1 + 模式 3 触觉坐标系（自动写入 workcell_config_paxini_h15.json）
+python3 -m bottle_squeeze_research.fr3_sim2real.calibrate_paxini_tactile \
+  --port /dev/ttyACM0 --zero --calibrate --write
+
+# 1. PaXini DexH15 实时 3D 仿真预览（开启掌心 IBVS + 抓取审计）
+python3 -m bottle_squeeze_research.fr3_sim2real.deploy_real \
+  --config bottle_squeeze_research/fr3_sim2real/workcell_config_paxini_h15.json \
+  --mode sim --view --start-mode table_upright --return-bottle --fill 0.50
+
+# 2. PaXini DexH15 真机上线前 Dry-Run 合约核验（零越限、零真机运动）
+MUJOCO_GL=egl python3 -m bottle_squeeze_research.fr3_sim2real.deploy_real \
+  --config bottle_squeeze_research/fr3_sim2real/workcell_config_paxini_h15.json \
+  --mode dry-run --start-mode table_upright --return-bottle --fill 0.50
+
+# 3. PaXini DexH15 真机实时运行（FR3 + pxdex.dh15 USB + 掌心 UVC 相机）
+python3 -m bottle_squeeze_research.fr3_sim2real.deploy_real \
+  --config bottle_squeeze_research/fr3_sim2real/workcell_config_paxini_h15.json \
+  --mode live --start-mode table_upright --return-bottle \
+  --fr3-ip 172.16.0.2 --dynamics 0.05 --tare-empty --auto-approach \
+  --paxini-port /dev/ttyACM0 --paxini-camera-port /dev/video0
+
+# 4. 运行 10 场景抓取偏姿与触觉盲区恢复基准 + 全部 22 项自动化测试
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MUJOCO_GL=egl CUDA_VISIBLE_DEVICES="" \
+  python3 -m bottle_squeeze_research.fr3_sim2real.eval_grasp_alignment_recovery --no-video
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MUJOCO_GL=egl CUDA_VISIBLE_DEVICES="" \
+  python3 -m unittest bottle_squeeze_research.fr3_sim2real.tests.test_sim2real_paxini_h15 -v
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MUJOCO_GL=egl CUDA_VISIBLE_DEVICES="" \
+  python3 -m unittest bottle_squeeze_research.fr3_sim2real.tests.test_three_scenes_paxini_h15 -v
+```
+
+### 三场景多工具强触觉涂布套件（500 mL 软瓶盲挤 + 50 mL 蓝海绵按压阀瓶 + 120 mL XM-DT15 羊毛毡平头瓶）
+
+同一套 `deploy_real.py` 与 `RealFR3PaxiniH15Backend` 根据配置文件中的 `task_type` 自动切换物理模型、抓取姿态与 PaXini Mode 1+3 闭环触觉控制律：
+
+- **场景 1（`workcell_config_paxini_h15.json`）**：500 mL 软瓶升级支持 `--policy tactile_blind`（纯盲盒无相机）与 `--variable-width`（`4.8→8.2→4.8 mm` 阶跃变宽），6 工况盲挤平均 MAE 较位置开环下降 `55.8%`（`5.59 → 2.47 mm`，变宽阶跃 `1.12 mm`）。
+- **场景 2（`workcell_config_paxini_sponge50ml.json`）**：50 mL 蓝海绵按压阀底涂瓶（`Ø34 × 110 mm`，精密三指+拇指捏取、小指收起避让），真实 `1.6 N` 弹簧开阀 / `3.0 N` 目标 / `6.5 N` 压溃保护；在 FR3 `±1.8 N` 腕力噪声与 `±4 mm / +3.5°` 未知斜板下湿膜覆盖率达 **`99.3%`、`0%` 压溃**（位置开环 `54.0%`，腕力闭环 `39.4%`）。
+- **场景 3（`workcell_config_paxini_felt120ml.json`）**：熙牧 XM-DT15 120 mL 羊毛毡平头底涂瓶（`Ø38 × 160 mm, 15 mm` 扁平毡头，笔式四指+拇指精密捏取 + PP 瓶腹微挤供液），支持 **90° 连续切向航向随动（`+20° → +110°`）** 与 **世界系双轴 Mode 1+3 斜坡调平**；在 `±6°` 未知横倾坡与单指坏死下全宽双边湿膜覆盖率均值 **`68.1%`**（位置开环 `15.8%` 的 `4.3×`，腕力闭环 `9.0%` 的 `7.6×`）。
+
+```bash
+# 场景 1：500 mL 软瓶纯盲触觉 + 变宽阶跃 3D 实时预览
+python3 -m bottle_squeeze_research.fr3_sim2real.deploy_real \
+  --config bottle_squeeze_research/fr3_sim2real/workcell_config_paxini_h15.json \
+  --mode sim --view --start-mode in_hand --policy tactile_blind --variable-width --fill 0.40 --dr
+
+# 场景 2：50 mL 蓝海绵按压阀底涂瓶 3D 实时预览 & Dry-Run
+python3 -m bottle_squeeze_research.fr3_sim2real.deploy_real \
+  --config bottle_squeeze_research/fr3_sim2real/workcell_config_paxini_sponge50ml.json \
+  --mode sim --view --start-mode table_upright --return-bottle --plate-z-offset 0.002 --plate-pitch 2.5 --dr
+MUJOCO_GL=egl python3 -m bottle_squeeze_research.fr3_sim2real.deploy_real \
+  --config bottle_squeeze_research/fr3_sim2real/workcell_config_paxini_sponge50ml.json \
+  --mode dry-run --start-mode table_upright --return-bottle --plate-z-offset 0.002 --plate-pitch 2.5
+
+# 场景 3：120 mL XM-DT15 15 mm 羊毛毡平头底涂瓶 3D 实时预览 & Dry-Run
+python3 -m bottle_squeeze_research.fr3_sim2real.deploy_real \
+  --config bottle_squeeze_research/fr3_sim2real/workcell_config_paxini_felt120ml.json \
+  --mode sim --view --start-mode table_upright --return-bottle --plate-z-offset 0.002 --plate-roll 4.0 --dr
+MUJOCO_GL=egl python3 -m bottle_squeeze_research.fr3_sim2real.deploy_real \
+  --config bottle_squeeze_research/fr3_sim2real/workcell_config_paxini_felt120ml.json \
+  --mode dry-run --start-mode table_upright --return-bottle --plate-z-offset 0.002 --plate-roll 4.0
+
+# 一键运行三场景联合触觉消融评测 + 看板 + 场景 2/3 双视角高清视频与分镜
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MUJOCO_GL=egl CUDA_VISIBLE_DEVICES="" \
+  python3 -m bottle_squeeze_research.fr3_sim2real.eval_three_scenes_tactile
+```

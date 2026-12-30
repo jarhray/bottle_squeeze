@@ -50,7 +50,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from .config import PACKAGE_DIR, WorkcellConfig
+from .config import DEFAULT_WORKCELL_CONFIG, PACKAGE_DIR, WorkcellConfig
 from .fr3_kinematics_mj import flange_target_for_bottle_nozzle
 from .fr3_rh5dg2_scene import DomainRandomizationConfig, MuJoCoFR3RH5DG2Backend
 from .policies import (
@@ -61,6 +61,7 @@ from .policies import (
     Sim2RealBottlePolicy,
     TactileProprioFlowNet,
     build_realtime_feature_vector,
+    create_role_decoupled_mapper,
 )
 from .robot_interface import RobotAction
 
@@ -160,8 +161,8 @@ def _make_rma_target(priv: dict, env: MuJoCoFR3RH5DG2Backend, cfg: WorkcellConfi
 def _collect_worker_episodes(args_tuple) -> Tuple[np.ndarray, np.ndarray]:
     """Worker process: collect domain-randomized (X_seq, Y_target) samples across nominal + thin/wide bottle radii."""
     torch.set_num_threads(1)
-    worker_id, n_episodes, seed_base, mode_mix, ckpt_path = args_tuple
-    cfg = WorkcellConfig.load()
+    worker_id, n_episodes, seed_base, mode_mix, ckpt_path, config_path = args_tuple
+    cfg = WorkcellConfig.load(config_path)
     # Multi-radius curriculum: 70% nominal Ø66 mm, 15% thin Ø58 mm, 15% wide Ø72 mm
     n_thin = max(1, int(round(0.15 * n_episodes))) if n_episodes >= 6 else 0
     n_wide = max(1, int(round(0.15 * n_episodes))) if n_episodes >= 6 else 0
@@ -191,7 +192,8 @@ def _collect_worker_episodes(args_tuple) -> Tuple[np.ndarray, np.ndarray]:
 
 
 def _run_worker_episodes(env, cfg, worker_id, n_episodes, seed_base, mode_mix, ckpt_path) -> Tuple[np.ndarray, np.ndarray]:
-    hand_mapper = RoleDecoupledHandMapper(cfg.side)
+    is_paxini = getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15"
+    hand_mapper = create_role_decoupled_mapper(cfg)
     traj = LCornerTrajectory(cfg.l_leg1_m, cfg.l_radius_m, cfg.l_leg2_m, cfg.v_straight_m_s, cfg.v_corner_m_s)
     rng = np.random.default_rng(seed_base + 7919 * worker_id)
     dt = env.control_dt
@@ -213,12 +215,12 @@ def _run_worker_episodes(env, cfg, worker_id, n_episodes, seed_base, mode_mix, c
         T_hover = flange_target_for_bottle_nozzle(nz_hover, cfg)
         ik_hover = env.kin.solve_ik(T_hover, obs.q_arm, q_nominal=cfg.fr3_grasp_seed_rad)
         q_arm_cur = obs.q_arm.copy()
-        hold_ep = float(rng.uniform(0.96, 1.24))
+        hold_ep = float(rng.uniform(1.00, 1.24) if is_paxini else rng.uniform(0.96, 1.24))
         q_hand_hold = hand_mapper.map_to_joint_rad(hold_ep, 0.02)
 
         fzs, tb_s, pb_s, qhb_s = [], [], [], []
         caliper_off = 0.0
-        h_idx = list(RoleDecoupledHandMapper.HOLD_INDICES)
+        h_idx = list(hand_mapper.HOLD_INDICES)
         for k in range(15):
             u = min(1.0, (k + 1) / 5.0)
             q_a = q_arm_cur + u * (ik_hover.q_rad - q_arm_cur)
@@ -229,22 +231,36 @@ def _run_worker_episodes(env, cfg, worker_id, n_episodes, seed_base, mode_mix, c
                 tb_s.append(obs.touch_normal_n.copy())
                 pb_s.append(obs.palm_normal_n.copy())
                 qhb_s.append(obs.q_hand_rad.copy())
-                q_hm = float(np.mean(obs.q_hand_rad[h_idx]))
-                q_pip = 0.5 * float(obs.q_hand_rad[6] + obs.q_hand_rad[7])
+                q_obs_m = hand_mapper.obs_to_motor_space(obs.q_hand_rad)
+                q_hm = float(np.mean(q_obs_m[h_idx]))
                 q_herr = float(np.mean(q_hand_hold[h_idx])) - q_hm
                 fn_h_now = float(np.sum(obs.touch_normal_n[:2]))
                 fn_min_p = float(min(obs.touch_normal_n[0], obs.touch_normal_n[1]))
-                if (
-                    q_hm > 0.824
-                    and q_pip > 0.788
-                    and min(float(obs.q_hand_rad[6]), float(obs.q_hand_rad[7])) > 0.748
-                    and abs(float(obs.q_hand_rad[6] - obs.q_hand_rad[7])) < 0.18
-                ):
-                    ds_r = (q_hm - 0.822) / 0.145
-                elif q_hm < 0.776 and q_pip < 0.712 and q_herr >= 0.145 and fn_h_now >= 34.0 and fn_min_p >= 16.0:
-                    ds_r = (q_pip - 0.722) / 0.185
+                if is_paxini:
+                    q_pip = 0.5 * float(obs.q_hand_rad[1] + obs.q_hand_rad[4])
+                    if (
+                        q_pip > 0.575
+                        and min(float(obs.q_hand_rad[1]), float(obs.q_hand_rad[4])) > 0.530
+                        and abs(float(obs.q_hand_rad[1] - obs.q_hand_rad[4])) < 0.22
+                    ):
+                        ds_r = (q_pip - 0.565) / 0.38
+                    elif q_pip < 0.478 and q_hm < 0.778 and fn_h_now >= 66.0 and fn_min_p >= 20.0:
+                        ds_r = (q_pip - 0.485) / 0.35
+                    else:
+                        ds_r = 0.0
                 else:
-                    ds_r = 0.0
+                    q_pip = 0.5 * float(obs.q_hand_rad[6] + obs.q_hand_rad[7])
+                    if (
+                        q_hm > 0.824
+                        and q_pip > 0.788
+                        and min(float(obs.q_hand_rad[6]), float(obs.q_hand_rad[7])) > 0.748
+                        and abs(float(obs.q_hand_rad[6] - obs.q_hand_rad[7])) < 0.18
+                    ):
+                        ds_r = (q_hm - 0.822) / 0.145
+                    elif q_hm < 0.776 and q_pip < 0.712 and q_herr >= 0.145 and fn_h_now >= 34.0 and fn_min_p >= 16.0:
+                        ds_r = (q_pip - 0.722) / 0.185
+                    else:
+                        ds_r = 0.0
                 caliper_off = 0.55 * caliper_off + 0.45 * float(np.clip(ds_r, -0.18, 0.22))
 
         m_est = max(0.0, -(float(np.mean(fzs)) - float(cfg.hand_empty_mass_tare_n)) / 9.81)
@@ -448,9 +464,10 @@ def collect_parallel(
     seed_base: int,
     mode_mix: Tuple[str, ...],
     ckpt_path: str | None = None,
+    config_path: str = str(DEFAULT_WORKCELL_CONFIG),
 ) -> Tuple[np.ndarray, np.ndarray]:
     per_w = [total_episodes // n_workers + (1 if i < total_episodes % n_workers else 0) for i in range(n_workers)]
-    tasks = [(i, per_w[i], seed_base, mode_mix, ckpt_path) for i in range(n_workers) if per_w[i] > 0]
+    tasks = [(i, per_w[i], seed_base, mode_mix, ckpt_path, config_path) for i in range(n_workers) if per_w[i] > 0]
     if len(tasks) == 1:
         return _collect_worker_episodes(tasks[0])
     # Spawn CPU-only workers without initializing CUDA contexts in child processes!
@@ -481,11 +498,11 @@ def collect_parallel(
 def _collect_table_pickup_dagger_inproc(args_tuple) -> Tuple[np.ndarray, np.ndarray]:
     """Isolated single-process collector for table_upright EGL RGB-D pickup DAgger trajectories."""
     torch.set_num_threads(1)
-    n_episodes, seed_base, ckpt_path = args_tuple
+    n_episodes, seed_base, ckpt_path, config_path = args_tuple
     if n_episodes <= 0:
         return np.zeros((0, FEATURE_DIM, HISTORY_LEN), dtype=np.float32), np.zeros((0, 4), dtype=np.float32)
 
-    cfg = WorkcellConfig.load()
+    cfg = WorkcellConfig.load(config_path)
     dr = _make_robust_train_dr()
     env = MuJoCoFR3RH5DG2Backend(
         cfg=cfg,
@@ -545,6 +562,7 @@ def collect_table_pickup_dagger(
     n_episodes: int,
     seed_base: int,
     ckpt_path: str | None = None,
+    config_path: str = str(DEFAULT_WORKCELL_CONFIG),
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Collect real end-to-end `table_upright` autonomous pickup -> 180-deg flip -> weigh -> coat
@@ -560,7 +578,7 @@ def collect_table_pickup_dagger(
     try:
         ctx = mp.get_context("spawn")
         with ctx.Pool(1) as pool:
-            return pool.apply(_collect_table_pickup_dagger_inproc, ((n_episodes, seed_base, ckpt_path),))
+            return pool.apply(_collect_table_pickup_dagger_inproc, ((n_episodes, seed_base, ckpt_path, config_path),))
     finally:
         if prev_worker_flag is None:
             os.environ.pop("FR3_SIM_CPU_WORKER", None)
@@ -581,6 +599,7 @@ def train_network(
     batch_size: int = 256,
     lr: float = 1.8e-3,
     device: str = "cuda",
+    is_paxini: bool = False,
 ) -> Tuple[TactileProprioFlowNet, dict]:
     torch.manual_seed(42)
     if device == "cpu":
@@ -616,12 +635,22 @@ def train_network(
             xb_aug = xb.clone()
             log_g = torch.empty((xb.shape[0], 1, 1), device=device).uniform_(-0.94, 0.85)
             tac_gain = torch.exp(log_g)
-            pad_drop = (torch.rand((xb.shape[0], 13, 1), device=device) > 0.18).float()
-            xb_aug[:, :13, :] = (xb_aug[:, :13, :] * tac_gain + 0.045 * torch.randn_like(xb_aug[:, :13, :])) * pad_drop
-            fn_pos_aug = torch.clamp(xb_aug[:, :5, :], min=0.0) * 15.0
-            plm_pos_aug = torch.clamp(xb_aug[:, 5:8, :], min=0.0) * 30.0
-            tot_tac_aug = fn_pos_aug.sum(dim=1, keepdim=True) + plm_pos_aug.sum(dim=1, keepdim=True) + 1.5
-            xb_aug[:, 13:18, :] = fn_pos_aug / tot_tac_aug
+            if is_paxini:
+                # Real DexH15 has 5 fingertip tactile channels ([0:5] normal, [8:13] tangential);
+                # [5:8] are GMH15-E PIP magnetic encoders -> keep immune to tactile gain/pad dropout!
+                pad_drop_5 = (torch.rand((xb.shape[0], 5, 1), device=device) > 0.18).float()
+                xb_aug[:, :5, :] = (xb_aug[:, :5, :] * tac_gain + 0.045 * torch.randn_like(xb_aug[:, :5, :])) * pad_drop_5
+                xb_aug[:, 8:13, :] = (xb_aug[:, 8:13, :] * tac_gain + 0.045 * torch.randn_like(xb_aug[:, 8:13, :])) * pad_drop_5
+                xb_aug[:, 5:8, :] = xb_aug[:, 5:8, :] + 0.015 * torch.randn_like(xb_aug[:, 5:8, :])
+                fn_pos_aug = torch.clamp(xb_aug[:, :5, :], min=0.0) * 15.0
+                xb_aug[:, 13:18, :] = fn_pos_aug / (fn_pos_aug.sum(dim=1, keepdim=True) + 1.5)
+            else:
+                pad_drop = (torch.rand((xb.shape[0], 13, 1), device=device) > 0.18).float()
+                xb_aug[:, :13, :] = (xb_aug[:, :13, :] * tac_gain + 0.045 * torch.randn_like(xb_aug[:, :13, :])) * pad_drop
+                fn_pos_aug = torch.clamp(xb_aug[:, :5, :], min=0.0) * 15.0
+                plm_pos_aug = torch.clamp(xb_aug[:, 5:8, :], min=0.0) * 30.0
+                tot_tac_aug = fn_pos_aug.sum(dim=1, keepdim=True) + plm_pos_aug.sum(dim=1, keepdim=True) + 1.5
+                xb_aug[:, 13:18, :] = fn_pos_aug / tot_tac_aug
             xb_aug[:, 18:, :] = xb_aug[:, 18:, :] + 0.015 * torch.randn_like(xb_aug[:, 18:, :])
             pred = net(xb_aug)
             loss_vec = huber(pred / y_scale, yb / y_scale) * w_loss
@@ -673,7 +702,8 @@ def train_network(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train Sim-to-Real Tactile-Proprioceptive Policy on FR3+RH5DG2 MuJoCo Scene")
+    parser = argparse.ArgumentParser(description="Train Sim-to-Real Tactile-Proprioceptive Policy on FR3+(RH5DG2|PaXini DexH15) MuJoCo Scene")
+    parser.add_argument("--config", type=Path, default=DEFAULT_WORKCELL_CONFIG, help="Workcell config JSON (RH5DG2 or PaXini DexH15)")
     parser.add_argument("--episodes", type=int, default=96, help="Round-1 DR episodes (default 96)")
     parser.add_argument("--dagger-episodes", type=int, default=48, help="Round-2 DAgger on-policy DR episodes (default 48)")
     parser.add_argument("--pickup-dagger-episodes", type=int, default=20, help="End-to-end table_upright pickup DAgger episodes (default 20)")
@@ -682,30 +712,33 @@ def main():
     parser.add_argument("--allow-high-ram", action="store_true", help="Disable automatic RAM guard capping --workers")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto", help="Training device (default auto)")
     parser.add_argument("--epochs", type=int, default=90, help="Training epochs per round")
-    parser.add_argument("--out", type=str, default=str(PACKAGE_DIR / "checkpoints/sim2real_tactile_policy.pt"))
+    parser.add_argument("--out", type=str, default=None, help="Output checkpoint .pt path (defaults to cfg.policy_checkpoint)")
     args = parser.parse_args()
     args.workers = _cap_safe_workers(args.workers, allow_high_ram=args.allow_high_ram)
 
-    cfg = WorkcellConfig.load()
-    cfg.save()
+    cfg = WorkcellConfig.load(args.config)
+    is_paxini = getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15"
+    hand_label = "PaXini DexH15 (7-motor / 15-joint GMH15-E)" if is_paxini else "RH5DG2 (13-DoF)"
     if args.device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
     else:
         device = args.device
-    out_path = Path(args.out)
+    out_path = Path(args.out) if args.out is not None else Path(cfg.policy_checkpoint)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_str = str(Path(args.config).resolve())
 
     print("=" * 80)
-    print(f"[Sim2Real Train] FR3 (7-DoF) + RH5DG2 (13-DoF) Soft Bottle | device={device} | workers={args.workers}")
+    print(f"[Sim2Real Train] FR3 (7-DoF) + {hand_label} Soft Bottle | device={device} | workers={args.workers}")
     print("=" * 80)
 
     t0 = time.time()
-    print(f"\n[Round 1] Collecting {args.episodes} Domain-Randomized full 7-DoF FR3+RH5DG2 episodes...")
+    print(f"\n[Round 1] Collecting {args.episodes} Domain-Randomized full 7-DoF FR3+{cfg.hand_type} episodes...")
     X1, Y1 = collect_parallel(
         total_episodes=args.episodes,
         n_workers=args.workers,
         seed_base=100,
         mode_mix=("teacher_clean", "teacher_noisy", "probe_wave", "teacher_noisy"),
+        config_path=cfg_str,
     )
     print(f"  Collected Round-1 dataset: X={X1.shape}, Y={Y1.shape} in {time.time() - t0:.1f}s")
 
@@ -716,19 +749,22 @@ def main():
         n_workers=min(args.workers, args.val_episodes),
         seed_base=90000,
         mode_mix=("teacher_clean", "teacher_noisy", "probe_wave"),
+        config_path=cfg_str,
     )
     print(f"  Collected Val dataset: X_val={X_val.shape} in {time.time() - t_v:.1f}s")
     if args.pickup_dagger_episodes > 0:
-        Xv_p, Yv_p = collect_table_pickup_dagger(n_episodes=4, seed_base=98000, ckpt_path=None)
+        Xv_p, Yv_p = collect_table_pickup_dagger(n_episodes=4, seed_base=98000, ckpt_path=None, config_path=cfg_str)
         if len(Xv_p) > 0:
             X_val = np.concatenate([X_val, Xv_p], axis=0)
             Y_val = np.concatenate([Y_val, Yv_p], axis=0)
 
     print("\n[Round 1 Training] Training TactileProprioFlowNet (Stage 1)...")
-    net1, metrics1 = train_network(X1, Y1, X_val, Y_val, epochs=max(45, args.epochs // 2), device=device)
+    net1, metrics1 = train_network(X1, Y1, X_val, Y_val, epochs=max(45, args.epochs // 2), device=device, is_paxini=is_paxini)
+    schema_tag = "fr3-paxini-h15-sim2real-tactile-v2" if is_paxini else "fr3-rh5dg2-sim2real-tactile-v2"
     torch.save(
         {
-            "schema": "fr3-rh5dg2-sim2real-tactile-v2",
+            "schema": schema_tag,
+            "hand_type": cfg.hand_type,
             "in_channels": FEATURE_DIM,
             "seq_len": HISTORY_LEN,
             "out_dim": 4,
@@ -754,6 +790,7 @@ def main():
             seed_base=50000,
             mode_mix=("student_dagger", "student_dagger", "teacher_noisy"),
             ckpt_path=str(out_path),
+            config_path=cfg_str,
         )
         print(f"  Collected DAgger dataset: X2={X2.shape} in {time.time() - t_d:.1f}s")
         X_parts.append(X2)
@@ -765,6 +802,7 @@ def main():
             n_episodes=args.pickup_dagger_episodes,
             seed_base=70000,
             ckpt_path=str(out_path),
+            config_path=cfg_str,
         )
         if len(Xp) > 0:
             # Upweight post-pickup samples 2x so post-pickup seating distribution is strongly represented!
@@ -775,12 +813,13 @@ def main():
     Y_all = np.concatenate(Y_parts, axis=0)
 
     print(f"\n[Round 2 Final Training] Training final TactileProprioFlowNet on {len(X_all)} samples...")
-    net_final, metrics_final = train_network(X_all, Y_all, X_val, Y_val, epochs=args.epochs, device=device)
+    net_final, metrics_final = train_network(X_all, Y_all, X_val, Y_val, epochs=args.epochs, device=device, is_paxini=is_paxini)
     if device == "cuda" and torch.cuda.is_available():
         torch.cuda.empty_cache()
 
     payload = {
-        "schema": "fr3-rh5dg2-sim2real-tactile-v2",
+        "schema": schema_tag,
+        "hand_type": cfg.hand_type,
         "in_channels": FEATURE_DIM,
         "seq_len": HISTORY_LEN,
         "out_dim": 4,

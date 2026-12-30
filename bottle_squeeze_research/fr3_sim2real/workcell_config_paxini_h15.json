@@ -1,0 +1,178 @@
+{
+  "side": "right",
+  "hand_type": "paxini_h15",
+  "fr3_urdf": "assets/robots/fr3/urdf/fr3.urdf",
+  "fr3_mesh_root": "assets/robots/fr3/meshes",
+  "rh5dg2_urdf": "assets/robots/rh5dg2/urdf/RH5DG2_R_2026_01_12.urdf",
+  "rh5dg2_mesh_dir": "assets/robots/rh5dg2/meshes",
+  "paxini_h15_urdf": "assets/robots/paxini_h15/urdf/DexH15_right_urdf.urdf",
+  "paxini_h15_mesh_dir": "assets/robots/paxini_h15/meshes",
+  "paxini_fr3_adapter_stl": "assets/robots/paxini_h15/meshes/paxini_h15_fr3_flange_3dprint_ppacf.stl",
+  "paxini_kinematics_params_json": "assets/robots/paxini_h15/params/gmh15_e_kinematics_params.json",
+  "flange_from_hand_flange_xyz_m": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "flange_from_hand_flange_wxyz": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+  ],
+  "fr3_home_rad": [
+    0.0,
+    -0.7853981634,
+    0.0,
+    -2.3561944902,
+    0.0,
+    1.5707963268,
+    0.7853981634
+  ],
+  "fr3_grasp_seed_rad": [
+    -0.3544,
+    0.6592,
+    -0.1029,
+    -2.0823,
+    1.8567,
+    1.6256,
+    -1.1663
+  ],
+  "fr3_upright_pick_seed_rad": [
+    -0.5954,
+    0.6401,
+    -0.2728,
+    -2.1788,
+    1.5335,
+    1.3871,
+    1.8996
+  ],
+  "fr3_scan_rad": [
+    0.15,
+    -0.55,
+    0.0,
+    -2.2,
+    0.0,
+    1.65,
+    0.78
+  ],
+  "pickup_bottle_default_xy_m": [
+    0.49,
+    -0.245
+  ],
+  "pickup_zone_x_range_m": [
+    0.37,
+    0.61
+  ],
+  "pickup_zone_y_range_m": [
+    -0.36,
+    -0.185
+  ],
+  "pickup_table_z_m": 0.0,
+  "pickup_standoff_m": 0.115,
+  "pickup_lift_z_m": 0.285,
+  "third_person_cam_pos_base_m": [
+    1.1,
+    -0.54,
+    0.56
+  ],
+  "third_person_cam_lookat_base_m": [
+    0.51,
+    -0.12,
+    0.12
+  ],
+  "third_person_cam_fovy_deg": 46.0,
+  "third_person_cam_width": 640,
+  "third_person_cam_height": 480,
+  "third_person_T_base_cam_opencv": null,
+  "third_person_intrinsics_fx_fy_cx_cy": null,
+  "real_cam_color_topic": "/camera/camera/color/image_raw",
+  "real_cam_depth_topic": "/camera/camera/aligned_depth_to_color/image_raw",
+  "real_cam_info_topic": "/camera/camera/color/camera_info",
+  "real_cam_depth_scale": 0.001,
+  "plate_top_z_m": 0.02,
+  "path_origin_xy_m": [
+    0.56,
+    -0.05
+  ],
+  "path_yaw_deg": 0.0,
+  "nozzle_clearance_m": 0.011,
+  "l_leg1_m": 0.07,
+  "l_radius_m": 0.02,
+  "l_leg2_m": 0.07,
+  "v_straight_m_s": 0.042,
+  "v_corner_m_s": 0.015,
+  "target_bead_width_mm": 6.5,
+  "hand_approach_yaw_rad": 0.85,
+  "bottle_nozzle_in_hand_flange_m": [
+    0.048,
+    -0.1,
+    0.096
+  ],
+  "coating_nozzle_offset_hf_m": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "bottle_total_volume_ml": 500.0,
+  "bottle_empty_mass_kg": 0.052,
+  "fluid_density_kg_per_l": 1.05,
+  "yield_pressure_pa": 1400.0,
+  "suckback_pressure_pa": 250.0,
+  "flow_coeff": 0.045,
+  "flow_index_n": 0.55,
+  "nozzle_inertia_tau_s": 0.055,
+  "panel_effective_area_m2": 0.0022,
+  "wall_stiffness_n_m": 480.0,
+  "bead_thickness_coeff_mm": 1.4,
+  "policy_hz": 20.0,
+  "weigh_duration_s": 0.72,
+  "weigh_lift_z_m": 0.015,
+  "fr3_relative_dynamics": 0.06,
+  "fr3_max_feedback_gap_rad": 0.15,
+  "fr3_max_joint_step_rad": 0.06,
+  "hand_namespace": "/paxini/right",
+  "hand_use_skip_mask_for_hold": false,
+  "hand_empty_mass_tare_n": 0.0,
+  "fr3_wrench_sign": -1.0,
+  "hand_init_write_mode_force": false,
+  "hand_init_write_speed": false,
+  "hand_init_speed_raw": 1000,
+  "hand_init_force_raw": 800,
+  "paxini_connection_mode": "usb",
+  "paxini_port": "/dev/ttyACM0",
+  "paxini_baud_rate": 4000000,
+  "paxini_slave_address": 0,
+  "paxini_hardware_version": "E",
+  "paxini_camera_port": "/dev/video0",
+  "paxini_camera_width": 640,
+  "paxini_camera_height": 480,
+  "paxini_camera_fps": 30.0,
+  "paxini_max_velocity": 450,
+  "paxini_max_current": 550,
+  "paxini_tactile_mode": "resultant_plus_press",
+  "paxini_press_coord_scale_mm": 1.0,
+  "paxini_press_four_finger_center_xy_mm": [
+    0.0,
+    0.0
+  ],
+  "paxini_press_four_finger_half_xy_mm": [
+    7.65,
+    11.07
+  ],
+  "paxini_press_thumb_center_xy_mm": [
+    0.0,
+    0.0
+  ],
+  "paxini_press_thumb_half_xy_mm": [
+    13.21,
+    20.14
+  ],
+  "paxini_press_axis_signs_uv": [
+    1.0,
+    1.0
+  ],
+  "enable_palm_ibvs": true,
+  "enable_contact_audit_regrasp": true,
+  "policy_checkpoint": "checkpoints/sim2real_tactile_policy_paxini_h15.pt"
+}

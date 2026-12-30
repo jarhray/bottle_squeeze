@@ -1,0 +1,15 @@
+{
+  "n_train_samples": 23984,
+  "n_val_samples": 3668,
+  "total_wall_s": 692.2,
+  "metrics": {
+    "best_epoch": 22,
+    "val_loss": 0.20881199836730957,
+    "p_mae_kpa": 0.9392285346984863,
+    "p_rmse_kpa": 1.2957885265350342,
+    "flow_mae_ml_s": 0.19111815094947815,
+    "flow_rmse_ml_s": 0.3092944025993347,
+    "fill_mae_pct": 3.021425247192383,
+    "dp_ds_mae_kpa": 2.471745491027832
+  }
+}

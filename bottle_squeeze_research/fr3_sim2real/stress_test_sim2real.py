@@ -22,7 +22,7 @@ import mujoco
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from .config import PACKAGE_DIR, WorkcellConfig
+from .config import DEFAULT_WORKCELL_CONFIG, PACKAGE_DIR, WorkcellConfig
 from .deploy_real import run_episode
 from .eval_and_visualize import RESULTS_DIR, compute_metrics
 from .fr3_rh5dg2_scene import DomainRandomizationConfig, MuJoCoFR3RH5DG2Backend
@@ -1183,7 +1183,8 @@ def _render_scenario_frames(
             if kind == "coat" or in_coat:
                 renderer.update_scene(env.data, camera="cam_hand_closeup")
                 img_r = renderer.render().copy()
-                r_badge = "特写: RH5DG2 持-挤解耦与 L 型涂布"
+                hand_lbl = "PaXini DexH15" if getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15" else "RH5DG2"
+                r_badge = f"特写: {hand_lbl} 持-挤解耦与 L 型涂布"
             else:
                 renderer.update_scene(env.data, camera="cam_third_person")
                 img_r = renderer.render().copy()
@@ -1558,26 +1559,38 @@ def run_real_hardware_stress_suite(cfg: WorkcellConfig, checkpoint_path: Path, t
 
 def main():
     parser = argparse.ArgumentParser(description="Run or Visually Inspect 24-Scenario Sim-to-Real Robustness Stress Benchmark")
-    parser.add_argument("--checkpoint", type=Path, default=PACKAGE_DIR / "checkpoints/sim2real_tactile_policy.pt")
+    parser.add_argument("--config", type=Path, default=DEFAULT_WORKCELL_CONFIG)
+    parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--tag", type=str, default="v5_real_ready")
-    parser.add_argument("--out", type=Path, default=RESULTS_DIR / "stress_v5_real_ready.json")
+    parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--real-hardware-stress", action="store_true", help="Run 8-scenario real-hardware mismatch stress suite (FR3 ripple, slow RS-485 bus, 5° tripod tilt, weak torque + high damping)")
-    parser.add_argument("--real-out", type=Path, default=RESULTS_DIR / "real_hardware_v5_stress.json")
+    parser.add_argument("--real-out", type=Path, default=None)
     parser.add_argument("--compare-json", nargs="+", type=Path, default=None, help="Compare 2..4 JSON files [v1, v2(, v3, v4)] and plot")
     parser.add_argument("--compare-gen-json", nargs="+", type=Path, default=None, help="Optional [gen_v3, gen_v4_a(, gen_v4_b...)] JSONs for panel (b)")
     parser.add_argument("--plot-out", type=Path, default=RESULTS_DIR / "fig_sim2real_robustness_comparison.png")
     parser.add_argument("--random-generalization", type=int, default=0, help="Run N unseen multi-seed randomized OOD generalization trials")
     parser.add_argument("--gen-seed-base", type=int, default=5100, help="Base RNG seed for --random-generalization")
-    parser.add_argument("--gen-out", type=Path, default=RESULTS_DIR / "generalization_v4_24seeds.json")
+    parser.add_argument("--gen-out", type=Path, default=None)
     parser.add_argument("--list", action="store_true", help="List all 24 adversarial OOD scenario IDs and exit")
     parser.add_argument("--scenario", type=str, default=None, help="Run a single scenario by name or prefix (e.g. P05, C08)")
     parser.add_argument("--view", action="store_true", help="Open interactive 3D MuJoCo live viewer for --scenario")
     parser.add_argument("--record-video", type=Path, default=None, help="Record dual-view HD MP4 for --scenario")
     parser.add_argument("--return-bottle", action="store_true", help="Also flip & place bottle back on table (pickup scenarios)")
-    parser.add_argument("--render-showcase", action="store_true", help="Render 4-scenario OOD highlight MP4 & storyboard into results/")
+    parser.add_argument("--render-showcase", action="store_true", help="Render 4-scenario OOD highlight MP4 & storyboard into results dir")
     args = parser.parse_args()
 
-    cfg = WorkcellConfig.load()
+    cfg = WorkcellConfig.load(args.config)
+    is_paxini = getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15"
+    res_dir = PACKAGE_DIR / ("results_paxini_h15" if is_paxini else "results")
+    res_dir.mkdir(parents=True, exist_ok=True)
+    if args.checkpoint is None:
+        args.checkpoint = Path(cfg.policy_checkpoint)
+    if args.out is None:
+        args.out = res_dir / ("stress_paxini_h15.json" if is_paxini else "stress_v5_real_ready.json")
+    if args.real_out is None:
+        args.real_out = res_dir / ("real_hardware_paxini_h15_stress.json" if is_paxini else "real_hardware_v5_stress.json")
+    if args.gen_out is None:
+        args.gen_out = res_dir / (f"generalization_paxini_h15_{args.gen_seed_base}.json" if is_paxini else "generalization_v4_24seeds.json")
 
     if args.list:
         print("=== Group A: 12 Adversarial Autonomous Pickup Scenarios ===")
@@ -1621,8 +1634,8 @@ def main():
         render_ood_showcase(
             cfg,
             args.checkpoint,
-            out_mp4=RESULTS_DIR / "fr3_sim2real_ood_showcase.mp4",
-            out_storyboard=RESULTS_DIR / "fig_sim2real_ood_storyboard.png",
+            out_mp4=res_dir / ("fr3_paxini_h15_ood_showcase.mp4" if is_paxini else "fr3_sim2real_ood_showcase.mp4"),
+            out_storyboard=res_dir / "fig_sim2real_ood_storyboard.png",
         )
         return
 

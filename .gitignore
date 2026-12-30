@@ -1,20 +1,105 @@
-# Virtual environments & caches
+# ==============================================================================
+# Python virtual environments, caches & packaging
+# ==============================================================================
 .venv/
 venv/
+env/
+ENV/
+.conda/
 __pycache__/
 *.py[cod]
+*$py.class
 *.egg-info/
+*.egg
+.eggs/
+build/
+dist/
+*.whl
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.cache/
+.coverage
+coverage.xml
+htmlcov/
+.tox/
+.nox/
+.ipynb_checkpoints/
 
-# Runtime logs & real-robot recordings
+# ==============================================================================
+# ROS 2 / colcon & compiled binary artifacts
+# ==============================================================================
+install/
+log/
+*.so
+*.o
+*.a
+*.dylib
+*.dll
+
+# ==============================================================================
+# Real-robot recordings, raw telemetry, datasets & runtime logs
+# ==============================================================================
 recordings/
 MUJOCO_LOG.TXT
-*.npz
+mujoco.log
 *.log
+*.out
+*.lock
+*.npz
+*.npy
+*.h5
+*.hdf5
+*.pkl
+*.pickle
+*.bag
+*.db3
+*.mcap
+*.mcap.zstd
 
-# IDE / OS
+# Ignore ad-hoc videos & scratch checkpoints; keep curated benchmark demos & release weights
+*.avi
+*.mov
+*.mkv
+*.webm
+*.h264
+*.mp4
+!bottle_squeeze_research/results/*.mp4
+!bottle_squeeze_research/results_paxini_h15/*.mp4
+!bottle_squeeze_research/fr3_sim2real/results/*.mp4
+!bottle_squeeze_research/fr3_sim2real/results_paxini_h15/*.mp4
+
+*.ckpt
+*.pth
+*.pt
+!bottle_squeeze_research/fr3_sim2real/checkpoints/*.pt
+
+# Temporary / scratch exports
+tmp/
+temp/
+scratch/
+*.tmp
+*.bak
+*.orig
+*.pptx
+
+# ==============================================================================
+# Local secrets & environment variables
+# ==============================================================================
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ==============================================================================
+# IDE, editor & OS metadata
+# ==============================================================================
 .vscode/
 .idea/
+*.swp
+*.swo
+*~
 .DS_Store
+Thumbs.db
+Desktop.ini

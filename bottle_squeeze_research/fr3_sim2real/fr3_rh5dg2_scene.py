@@ -38,7 +38,14 @@ from .fr3_kinematics_mj import (
     rpy_to_rotmat,
 )
 from .fr3_mesh_convert import ensure_fr3_visual_objs
-from .robot_interface import RH5DG2JointMapper, RobotAction, RobotBackend, RobotObservation
+from .robot_interface import (
+    PaxiniH15MotorMapper,
+    RH5DG2JointMapper,
+    RobotAction,
+    RobotBackend,
+    RobotObservation,
+    create_hand_mapper,
+)
 from .third_person_perception import (
     BottleDetection3D,
     CameraCalibration,
@@ -46,11 +53,17 @@ from .third_person_perception import (
     get_third_person_calibration,
 )
 
-# Reuse the verified lumped air-liquid-solid bottle physics kernel from bottle_squeeze_research/sim
+# Reuse the verified lumped air-liquid-solid bottle physics kernel & PaXini GMH15-E MJCF helpers
 _SIM_DIR = Path(__file__).resolve().parents[1] / "sim"
 if str(_SIM_DIR) not in sys.path:
     sys.path.insert(0, str(_SIM_DIR))
 from fluid_bottle_physics import BottleFluidParams, LumpedFluidBottle  # noqa: E402
+from paxini_h15_bottle_sim import (  # noqa: E402
+    _export_paxini_h15_mjcf_parts,
+    map_paxini_hold_squeeze,
+    paxini_pip_to_dip,
+    paxini_tendon_and_equality_xml,
+)
 
 
 @dataclass
@@ -97,6 +110,10 @@ class DomainRandomizationConfig:
     hand_damping_scale_range: Tuple[float, float] = (1.0, 1.0)  # Models real tendon/lead-screw friction & sluggishness
     wrist_force_ripple_n: float = 0.0           # Models realistic real-FR3 O_F_ext_hat_K ±1.5..2.5 N motion ripple!
     wrist_force_bias_std_n: float = 0.0         # Models residual Franka Desk payload tare offset (N)!
+    # Realistic directional fingertip tactile pad attenuation (side/back non-sensing strikes read ~0 N!)
+    tactile_directional_pad_mask: bool = False
+    # Optional forced grasp-detection bias in base frame (dx, dy, dz) for misalignment recovery torture tests
+    forced_pickup_det_bias_m: Optional[Tuple[float, float, float]] = None
 
 
 def _fmt_vec(vals: Sequence[float]) -> str:
@@ -267,12 +284,19 @@ def _build_fr3_arm_mjcf(
     hf_xyz = _fmt_vec(cfg.flange_from_hand_flange_xyz_m)
     hf_quat = _fmt_vec(cfg.flange_from_hand_flange_wxyz)
 
-    # Build innermost fr3_link8 + wrist F/T sensor site + mounted RH5DG2 right hand
+    # Build innermost fr3_link8 + wrist F/T sensor site + mounted dexterous hand
+    palm_cam_xml = (
+        '\n                    <!-- Built-in PaXini DexH15 in-palm UVC camera (`right_index_camera_link_0`) -->\n'
+        '                    <camera name="cam_dexh15_palm" pos="0.012 -0.0045 0.056" '
+        'xyaxes="0.6196 0 -0.7849 0 -1 0" fovy="76"/>'
+        if getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15"
+        else ""
+    )
     inner_xml = f"""                <body name="fr3_link8" pos="{j8_xyz}" quat="{j8_quat}" gravcomp="1">
                   <inertial pos="0 0 0" mass="0.05" diaginertia="1e-5 1e-5 1e-5"/>
                   <site name="fr3_flange_site" pos="0 0 0" size="0.006" rgba="0.1 0.8 0.3 0.0"/>
-                  <!-- Exact physical FR3-to-RH5DG2 adapter mount from fr3_dual.json -->
-                  <body name="rh5dg2_mount" pos="{hf_xyz}" quat="{hf_quat}" gravcomp="1">
+                  <!-- Exact physical FR3-to-hand adapter mount -->
+                  <body name="rh5dg2_mount" pos="{hf_xyz}" quat="{hf_quat}" gravcomp="1">{palm_cam_xml}
                     {hand_inner_xml}
                   </body>
                 </body>"""
@@ -327,6 +351,7 @@ def _build_fr3_arm_mjcf(
 
 
 _CACHED_HAND_PARTS: Optional[Tuple[str, str]] = None
+_CACHED_PAXINI_PARTS: Optional[Tuple[str, str]] = None
 
 
 def _get_cached_hand_parts(cfg: WorkcellConfig) -> Tuple[str, str]:
@@ -334,6 +359,18 @@ def _get_cached_hand_parts(cfg: WorkcellConfig) -> Tuple[str, str]:
     if _CACHED_HAND_PARTS is None:
         _CACHED_HAND_PARTS = _export_rh5dg2_mjcf_parts(Path(cfg.rh5dg2_urdf), Path(cfg.rh5dg2_mesh_dir))
     return _CACHED_HAND_PARTS
+
+
+def _get_cached_paxini_parts(cfg: WorkcellConfig) -> Tuple[str, str]:
+    global _CACHED_PAXINI_PARTS
+    if _CACHED_PAXINI_PARTS is None:
+        adapter_p = Path(cfg.paxini_fr3_adapter_stl) if getattr(cfg, "paxini_fr3_adapter_stl", "") else None
+        _CACHED_PAXINI_PARTS = _export_paxini_h15_mjcf_parts(
+            Path(cfg.paxini_h15_urdf),
+            Path(cfg.paxini_h15_mesh_dir),
+            adapter_stl=adapter_p,
+        )
+    return _CACHED_PAXINI_PARTS
 
 
 def build_fr3_rh5dg2_bottle_xml(
@@ -344,8 +381,35 @@ def build_fr3_rh5dg2_bottle_xml(
     table_z_mismatch_m: float = 0.0,
     bottle_radius_scale: float = 1.0,
 ) -> str:
-    """Build complete MuJoCo MJCF for 7-DoF FR3 + 13-DoF RH5DG2 + 500 mL soft bottle + L-corner plate."""
-    hand_assets, hand_inner = _get_cached_hand_parts(cfg)
+    """Build complete MuJoCo MJCF for 7-DoF FR3 + (RH5DG2 or PaXini DexH15) + 500 mL soft bottle + L-corner plate."""
+    is_paxini = getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15"
+    if is_paxini:
+        hand_assets, hand_inner = _get_cached_paxini_parts(cfg)
+        tendon_xml, equality_xml, hand_act_xml = paxini_tendon_and_equality_xml(cfg.side)
+    else:
+        hand_assets, hand_inner = _get_cached_hand_parts(cfg)
+        tendon_xml = ""
+        equality_xml = """  <equality>
+    <joint joint1="right_thumb_pip_joint" joint2="right_thumb_mcp_joint" polycoef="0 1.0853 0 0 0" solref="0.004 1"/>
+    <joint joint1="right_index_dip_joint" joint2="right_index_pip_joint" polycoef="0 1.1232 0 0 0" solref="0.004 1"/>
+    <joint joint1="right_middle_dip_joint" joint2="right_middle_pip_joint" polycoef="0 1.1232 0 0 0" solref="0.004 1"/>
+    <joint joint1="right_ring_dip_joint" joint2="right_ring_pip_joint" polycoef="0 1.1232 0 0 0" solref="0.004 1"/>
+    <joint joint1="right_pinky_dip_joint" joint2="right_pinky_pip_joint" polycoef="0 1.1232 0 0 0" solref="0.004 1"/>
+  </equality>"""
+        hand_act_xml = """    <!-- 13 Active RH5DG2 Right Hand Actuators (matching real hardware torque specs) -->
+    <position name="act_pinky_mcp" joint="right_pinky_mcp_joint" kp="7.5" kv="0.65" forcerange="-1.8 1.8"/>
+    <position name="act_ring_mcp" joint="right_ring_mcp_joint" kp="7.5" kv="0.65" forcerange="-1.8 1.8"/>
+    <position name="act_middle_pitch" joint="right_middle_pitch_joint" kp="7.0" kv="0.60" forcerange="-1.6 1.6"/>
+    <position name="act_middle_mcp" joint="right_middle_mcp_joint" kp="5.0" kv="0.40" forcerange="-0.9 0.9"/>
+    <position name="act_index_pitch" joint="right_index_pitch_joint" kp="7.0" kv="0.60" forcerange="-1.6 1.6"/>
+    <position name="act_index_mcp" joint="right_index_mcp_joint" kp="5.0" kv="0.40" forcerange="-0.9 0.9"/>
+    <position name="act_pinky_pip" joint="right_pinky_pip_joint" kp="7.0" kv="0.60" forcerange="-1.5 1.5"/>
+    <position name="act_ring_pip" joint="right_ring_pip_joint" kp="7.0" kv="0.60" forcerange="-1.5 1.5"/>
+    <position name="act_middle_pip" joint="right_middle_pip_joint" kp="6.5" kv="0.55" forcerange="-1.4 1.4"/>
+    <position name="act_index_pip" joint="right_index_pip_joint" kp="6.5" kv="0.55" forcerange="-1.4 1.4"/>
+    <position name="act_thumb_yaw" joint="right_thumb_yaw_joint" kp="9.0" kv="0.70" forcerange="-2.2 2.2"/>
+    <position name="act_thumb_mcp" joint="right_thumb_mcp_joint" kp="9.0" kv="0.70" forcerange="-2.2 2.2"/>
+    <position name="act_thumb_dip" joint="right_thumb_dip_joint" kp="7.5" kv="0.60" forcerange="-1.8 1.8"/>"""
     fr3_assets, fr3_body, fr3_acts = _build_fr3_arm_mjcf(cfg, hand_inner)
 
     # 8 NON-OVERLAPPING octagonal deformable belly panels (r_flat=32.0 mm, r_corner=33.58 mm -> exact Ø66 mm
@@ -561,13 +625,9 @@ def build_fr3_rh5dg2_bottle_xml(
     </body>
   </worldbody>
 
-  <equality>
-    <joint joint1="right_thumb_pip_joint" joint2="right_thumb_mcp_joint" polycoef="0 1.0853 0 0 0" solref="0.004 1"/>
-    <joint joint1="right_index_dip_joint" joint2="right_index_pip_joint" polycoef="0 1.1232 0 0 0" solref="0.004 1"/>
-    <joint joint1="right_middle_dip_joint" joint2="right_middle_pip_joint" polycoef="0 1.1232 0 0 0" solref="0.004 1"/>
-    <joint joint1="right_ring_dip_joint" joint2="right_ring_pip_joint" polycoef="0 1.1232 0 0 0" solref="0.004 1"/>
-    <joint joint1="right_pinky_dip_joint" joint2="right_pinky_pip_joint" polycoef="0 1.1232 0 0 0" solref="0.004 1"/>
-  </equality>
+{tendon_xml}
+
+{equality_xml}
 
   <sensor>
     <force name="fr3_ee_force" site="fr3_flange_site"/>
@@ -577,20 +637,7 @@ def build_fr3_rh5dg2_bottle_xml(
   <actuator>
 {fr3_acts}
 
-    <!-- 13 Active RH5DG2 Right Hand Actuators (matching real hardware torque specs) -->
-    <position name="act_pinky_mcp" joint="right_pinky_mcp_joint" kp="7.5" kv="0.65" forcerange="-1.8 1.8"/>
-    <position name="act_ring_mcp" joint="right_ring_mcp_joint" kp="7.5" kv="0.65" forcerange="-1.8 1.8"/>
-    <position name="act_middle_pitch" joint="right_middle_pitch_joint" kp="7.0" kv="0.60" forcerange="-1.6 1.6"/>
-    <position name="act_middle_mcp" joint="right_middle_mcp_joint" kp="5.0" kv="0.40" forcerange="-0.9 0.9"/>
-    <position name="act_index_pitch" joint="right_index_pitch_joint" kp="7.0" kv="0.60" forcerange="-1.6 1.6"/>
-    <position name="act_index_mcp" joint="right_index_mcp_joint" kp="5.0" kv="0.40" forcerange="-0.9 0.9"/>
-    <position name="act_pinky_pip" joint="right_pinky_pip_joint" kp="7.0" kv="0.60" forcerange="-1.5 1.5"/>
-    <position name="act_ring_pip" joint="right_ring_pip_joint" kp="7.0" kv="0.60" forcerange="-1.5 1.5"/>
-    <position name="act_middle_pip" joint="right_middle_pip_joint" kp="6.5" kv="0.55" forcerange="-1.4 1.4"/>
-    <position name="act_index_pip" joint="right_index_pip_joint" kp="6.5" kv="0.55" forcerange="-1.4 1.4"/>
-    <position name="act_thumb_yaw" joint="right_thumb_yaw_joint" kp="9.0" kv="0.70" forcerange="-2.2 2.2"/>
-    <position name="act_thumb_mcp" joint="right_thumb_mcp_joint" kp="9.0" kv="0.70" forcerange="-2.2 2.2"/>
-    <position name="act_thumb_dip" joint="right_thumb_dip_joint" kp="7.5" kv="0.60" forcerange="-1.8 1.8"/>
+{hand_act_xml}
   </actuator>
 </mujoco>
 """
@@ -630,13 +677,22 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
             else np.asarray(self.cfg.pickup_bottle_default_xy_m, dtype=np.float64)
         )
         self.rng = np.random.default_rng(seed)
+        self._aux_rng = np.random.default_rng(seed + 99991)
         self.kin = FR3Kinematics(self.cfg.fr3_urdf)
-        self.hand_mapper = RH5DG2JointMapper(self.cfg.side)
+        self.is_paxini = getattr(self.cfg, "hand_type", "rh5dg2") == "paxini_h15"
+        self.hand_mapper = create_hand_mapper(self.cfg)
+        self.n_hand_joints = len(self.hand_mapper.joint_names)
+        self.n_hand_act = 7 if self.is_paxini else 13
         self.control_dt = 1.0 / float(self.cfg.policy_hz)
         self.num_beads = 240
         self._tp_renderer: Optional[mujoco.Renderer] = None
+        self._palm_renderer: Optional[mujoco.Renderer] = None
         self._rgb_renderer: Optional[mujoco.Renderer] = None
         self._rgb_renderer_wh: Tuple[int, int] = (0, 0)
+        self.enable_palm_camera: bool = bool(
+            self.is_paxini and getattr(self.cfg, "enable_palm_ibvs", False) and start_mode == "table_upright"
+        )
+        self.last_palm_rgb: Optional[np.ndarray] = None
         self.tp_calib: CameraCalibration = get_third_person_calibration(self.cfg)
         self.tp_detector = ThirdPersonBottleDetector(self.cfg, self.tp_calib)
         self.last_bottle_detection: Optional[BottleDetection3D] = None
@@ -669,33 +725,41 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
             mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, f"act_fr3_j{i}") for i in range(1, 8)
         ]
 
-        # 13 active hand joints in EXACT driver wire order
+        # Active/observed hand joints & actuators (13-DoF RH5DG2 or 15-joint / 7-motor PaXini DexH15)
         self.hand_jids = [
             mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, jn) for jn in self.hand_mapper.joint_names
         ]
         self.hand_qpos_adr = [int(self.model.jnt_qposadr[j]) for j in self.hand_jids]
         self.hand_dof_adr = [int(self.model.jnt_dofadr[j]) for j in self.hand_jids]
-        self.hand_act_ids = [
-            mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, an)
-            for an in (
-                "act_pinky_mcp", "act_ring_mcp", "act_middle_pitch", "act_middle_mcp",
-                "act_index_pitch", "act_index_mcp", "act_pinky_pip", "act_ring_pip",
-                "act_middle_pip", "act_index_pip", "act_thumb_yaw", "act_thumb_mcp", "act_thumb_dip",
-            )
-        ]
-        # Mimic joints for clean reset initialization
-        self.mimic_specs = [
-            ("right_thumb_pip_joint", "right_thumb_mcp_joint", 1.0853),
-            ("right_index_dip_joint", "right_index_pip_joint", 1.1232),
-            ("right_middle_dip_joint", "right_middle_pip_joint", 1.1232),
-            ("right_ring_dip_joint", "right_ring_pip_joint", 1.1232),
-            ("right_pinky_dip_joint", "right_pinky_pip_joint", 1.1232),
-        ]
+        if self.is_paxini:
+            self.hand_act_ids = [
+                mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, an)
+                for an in self.hand_mapper.actuator_names
+            ]
+            self.mimic_specs = []
+        else:
+            self.hand_act_ids = [
+                mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, an)
+                for an in (
+                    "act_pinky_mcp", "act_ring_mcp", "act_middle_pitch", "act_middle_mcp",
+                    "act_index_pitch", "act_index_mcp", "act_pinky_pip", "act_ring_pip",
+                    "act_middle_pip", "act_index_pip", "act_thumb_yaw", "act_thumb_mcp", "act_thumb_dip",
+                )
+            ]
+            # Mimic joints for clean reset initialization
+            self.mimic_specs = [
+                ("right_thumb_pip_joint", "right_thumb_mcp_joint", 1.0853),
+                ("right_index_dip_joint", "right_index_pip_joint", 1.1232),
+                ("right_middle_dip_joint", "right_middle_pip_joint", 1.1232),
+                ("right_ring_dip_joint", "right_ring_pip_joint", 1.1232),
+                ("right_pinky_dip_joint", "right_pinky_pip_joint", 1.1232),
+            ]
 
         # Key bodies, sites, geoms, sensors
         self.flange_bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "fr3_link8")
         self.flange_sid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, "fr3_flange_site")
-        self.hand_base_bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "right_hand_base")
+        palm_body_name = f"{self.cfg.side}_palm_link" if self.is_paxini else "right_hand_base"
+        self.hand_base_bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, palm_body_name)
         self.bottle_bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "bottle_root")
         self.nozzle_sid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, "nozzle_tip")
         self.n_belly_panels = 8
@@ -733,7 +797,38 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
             "index": mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "col_index_tip"),
             "thumb": mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "col_thumb_tip"),
         }
-        self.palm_geom_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "col_palm_sensor")
+        self.palm_geom_id = (
+            -1 if self.is_paxini else mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "col_palm_sensor")
+        )
+        # Official PaXini DexH15 URDF `*_tactile_link_0` frames (attached to `*_link_2` via fixed `*_tactile_joint_0`)
+        # and exact measured STL bounds in `*_tactile_link_0` frame:
+        #   +X_tac = lateral across pad, +Y_tac = proximal->distal along pad, +Z_tac = outward palmar sensing normal!
+        # Aligns MuJoCo CoP (u, v) and shear (fx, fy) 1-to-1 with real PX6AX-GEN3 `getFingerResultantForce()` +
+        # `getPressPositionForce()`!
+        self._paxini_tac_frames: Optional[List[Tuple[int, np.ndarray, np.ndarray, float, float, float, float]]] = None
+        if self.is_paxini:
+            side_p = self.cfg.side
+            urdf_tac_specs = (
+                (f"{side_p}_pinky_link_2",  (0.0089013, -0.0022139, 0.0), (-0.20944, -1.5708, -1.396), 0.0, 0.00955, 0.00765, 0.01107),
+                (f"{side_p}_ring_link_2",   (0.0089010, -0.0022121, 0.0), (-0.20944, -1.5708, -1.396), 0.0, 0.00955, 0.00765, 0.01107),
+                (f"{side_p}_middle_link_2", (0.0089000, -0.0022820, 0.0), (-0.20944, -1.5707, -1.396), 0.0, 0.00955, 0.00765, 0.01107),
+                (f"{side_p}_index_link_2",  (0.0089007, -0.0022127, 0.0), (-0.20944, -1.5708, -1.396), 0.0, 0.00955, 0.00765, 0.01107),
+                (f"{side_p}_thumb_link_2",  (0.0193560, -0.0056462, 0.0), (1.4314,   -1.5708, -3.1415), 0.0, 0.00795, 0.01321, 0.02014),
+            )
+            self._paxini_tac_frames = []
+            for bname, xyz, rpy, cx, cy, hx, hy in urdf_tac_specs:
+                bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, bname)
+                self._paxini_tac_frames.append(
+                    (
+                        int(bid),
+                        np.asarray(xyz, dtype=np.float64),
+                        rpy_to_rotmat(float(rpy[0]), float(rpy[1]), float(rpy[2])),
+                        float(cx),
+                        float(cy),
+                        float(hx),
+                        float(hy),
+                    )
+                )
 
         # Full finger body sets (for diagnostic audit comparing fingertip pads vs phalanx contacts)
         self.finger_body_sets: Dict[str, set] = {
@@ -751,7 +846,7 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
                 self.finger_body_sets["ring"].add(bid)
             elif "pinky" in bn:
                 self.finger_body_sets["pinky"].add(bid)
-            elif "right_hand_base" in bn or "rh5dg2_mount" in bn:
+            elif "right_hand_base" in bn or "rh5dg2_mount" in bn or "palm" in bn:
                 self.finger_body_sets["palm"].add(bid)
 
         self.bottle_body_set = {
@@ -789,7 +884,7 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
         self.episode_action_delay = 0
         self.action_queue: deque = deque()
         self.cam_delay_queue: deque = deque()
-        self.last_hand_ctrl = np.zeros(13, dtype=np.float64)
+        self.last_hand_ctrl = np.zeros(self.n_hand_act, dtype=np.float64)
         self.last_arm_ctrl = np.zeros(7, dtype=np.float64)
         self.last_nozzle_pos = np.zeros(3, dtype=np.float64)
         self.settled_bottle_quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
@@ -977,18 +1072,33 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
                 self.data.ctrl[self.arm_act_ids[i]] = q_arm0[i]
             self.last_arm_ctrl = q_arm0.copy()
 
-            q_open = self.hand_mapper.clamp_rad(
-                np.array([0.27, 0.27, 0.27, 0.02, 0.27, -0.04, 0.02, 0.02, 0.02, 0.02, 0.94, 0.02, 0.02]),
-                margin_rad=0.004,
-            )
-            for i, adr in enumerate(self.hand_qpos_adr):
-                self.data.qpos[adr] = q_open[i]
-                self.data.ctrl[self.hand_act_ids[i]] = q_open[i]
-            for child_jn, parent_jn, mult in self.mimic_specs:
-                cj = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, child_jn)
-                pj = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, parent_jn)
-                self.data.qpos[self.model.jnt_qposadr[cj]] = mult * self.data.qpos[self.model.jnt_qposadr[pj]]
-            self.last_hand_ctrl = q_open.copy()
+            if self.is_paxini:
+                q_open = self.hand_mapper.clamp_rad(
+                    np.array([0.02, 0.02, 0.02, 0.02, 1.15, 0.02, 0.02], dtype=np.float64),
+                    margin_rad=0.004,
+                )
+                q_init_15 = np.array(
+                    [0.02, 0.02, paxini_pip_to_dip(0.02)] * 4 + [1.15, 0.02, 0.02],
+                    dtype=np.float64,
+                )
+                for i, adr in enumerate(self.hand_qpos_adr):
+                    self.data.qpos[adr] = q_init_15[i]
+                for i, aid in enumerate(self.hand_act_ids):
+                    self.data.ctrl[aid] = q_open[i]
+                self.last_hand_ctrl = q_open.copy()
+            else:
+                q_open = self.hand_mapper.clamp_rad(
+                    np.array([0.27, 0.27, 0.27, 0.02, 0.27, -0.04, 0.02, 0.02, 0.02, 0.02, 0.94, 0.02, 0.02]),
+                    margin_rad=0.004,
+                )
+                for i, adr in enumerate(self.hand_qpos_adr):
+                    self.data.qpos[adr] = q_open[i]
+                    self.data.ctrl[self.hand_act_ids[i]] = q_open[i]
+                for child_jn, parent_jn, mult in self.mimic_specs:
+                    cj = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, child_jn)
+                    pj = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, parent_jn)
+                    self.data.qpos[self.model.jnt_qposadr[cj]] = mult * self.data.qpos[self.model.jnt_qposadr[pj]]
+                self.last_hand_ctrl = q_open.copy()
 
             # 2. Spawn bottle STANDING UPRIGHT on flat table (z = pickup_table_z_m)!
             if bottle_pickup_xy is not None:
@@ -1044,39 +1154,61 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
                 self.data.ctrl[self.arm_act_ids[i]] = q_arm0[i]
             self.last_arm_ctrl = q_arm0.copy()
 
-            init_hand_dict = {
-                "right_pinky_mcp_joint": 0.72,
-                "right_ring_mcp_joint": 0.71,
-                "right_middle_pitch_joint": 0.67,
-                "right_middle_mcp_joint": 0.02,
-                "right_index_pitch_joint": 0.67,
-                "right_index_mcp_joint": -0.04,
-                "right_pinky_pip_joint": 0.72,
-                "right_ring_pip_joint": 0.71,
-                "right_middle_pip_joint": 0.67,
-                "right_index_pip_joint": 0.67,
-                "right_thumb_yaw_joint": 0.94,
-                "right_thumb_mcp_joint": 0.18,
-                "right_thumb_dip_joint": 0.44,
-            }
-            q_hand0 = self.hand_mapper.clamp_rad(self.hand_mapper.dict_to_wire_rad(init_hand_dict), margin_rad=0.005)
-            for i, adr in enumerate(self.hand_qpos_adr):
-                self.data.qpos[adr] = q_hand0[i]
-                self.data.ctrl[self.hand_act_ids[i]] = q_hand0[i]
-            for child_jn, parent_jn, mult in self.mimic_specs:
-                cj = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, child_jn)
-                pj = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, parent_jn)
-                self.data.qpos[self.model.jnt_qposadr[cj]] = mult * self.data.qpos[self.model.jnt_qposadr[pj]]
+            if self.is_paxini:
+                q_init_15 = np.array(
+                    [
+                        1.02, 0.62, paxini_pip_to_dip(0.62),  # pinky
+                        1.04, 0.62, paxini_pip_to_dip(0.62),  # ring
+                        0.90, 0.56, paxini_pip_to_dip(0.56),  # middle
+                        0.88, 0.56, paxini_pip_to_dip(0.56),  # index
+                        1.15, 0.48, 0.76,                     # thumb
+                    ],
+                    dtype=np.float64,
+                )
+                for i, adr in enumerate(self.hand_qpos_adr):
+                    self.data.qpos[adr] = q_init_15[i]
+                # Flush-palm GMH15-E kiss-contact hold command matching RoleDecoupledPaxiniHandMapper(1.02, 0.02)
+                hold_cmd = self.hand_mapper.clamp_rad(
+                    np.array([0.824, 0.844, 0.6234, 0.6034, 1.1514, 0.4856, 0.7676], dtype=np.float64),
+                    margin_rad=0.004,
+                )
+                for i, aid in enumerate(self.hand_act_ids):
+                    self.data.ctrl[aid] = hold_cmd[i]
+                self.last_hand_ctrl = hold_cmd.copy()
+            else:
+                init_hand_dict = {
+                    "right_pinky_mcp_joint": 0.72,
+                    "right_ring_mcp_joint": 0.71,
+                    "right_middle_pitch_joint": 0.67,
+                    "right_middle_mcp_joint": 0.02,
+                    "right_index_pitch_joint": 0.67,
+                    "right_index_mcp_joint": -0.04,
+                    "right_pinky_pip_joint": 0.72,
+                    "right_ring_pip_joint": 0.71,
+                    "right_middle_pip_joint": 0.67,
+                    "right_index_pip_joint": 0.67,
+                    "right_thumb_yaw_joint": 0.94,
+                    "right_thumb_mcp_joint": 0.18,
+                    "right_thumb_dip_joint": 0.44,
+                }
+                q_hand0 = self.hand_mapper.clamp_rad(self.hand_mapper.dict_to_wire_rad(init_hand_dict), margin_rad=0.005)
+                for i, adr in enumerate(self.hand_qpos_adr):
+                    self.data.qpos[adr] = q_hand0[i]
+                    self.data.ctrl[self.hand_act_ids[i]] = q_hand0[i]
+                for child_jn, parent_jn, mult in self.mimic_specs:
+                    cj = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, child_jn)
+                    pj = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, parent_jn)
+                    self.data.qpos[self.model.jnt_qposadr[cj]] = mult * self.data.qpos[self.model.jnt_qposadr[pj]]
 
-            hold_cmd = q_hand0.copy()
-            hold_cmd[0] = 0.87
-            hold_cmd[1] = 0.86
-            hold_cmd[6] = 0.87
-            hold_cmd[7] = 0.86
-            hold_cmd = self.hand_mapper.clamp_rad(hold_cmd, margin_rad=0.005)
-            for i in range(13):
-                self.data.ctrl[self.hand_act_ids[i]] = hold_cmd[i]
-            self.last_hand_ctrl = hold_cmd.copy()
+                hold_cmd = q_hand0.copy()
+                hold_cmd[0] = 0.87
+                hold_cmd[1] = 0.86
+                hold_cmd[6] = 0.87
+                hold_cmd[7] = 0.86
+                hold_cmd = self.hand_mapper.clamp_rad(hold_cmd, margin_rad=0.005)
+                for i in range(13):
+                    self.data.ctrl[self.hand_act_ids[i]] = hold_cmd[i]
+                self.last_hand_ctrl = hold_cmd.copy()
 
             # Under DR (or explicit bottle_yaw_rad), randomize bottle yaw & slight in-hand seating offset
             # to mirror the exact ±5 mm seating variation seen after autonomous tabletop pickup!
@@ -1161,22 +1293,57 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
                 d_in[fly_mask] = self.rng.uniform(0.35, 1.85, size=int(np.sum(fly_mask))).astype(np.float32)
         noise_std = self.dr.cam_depth_noise_std_m if self.dr.enabled else 0.0
         det = self.tp_detector.detect_bottle(rgb, d_in, depth_noise_std_m=noise_std, rng=self.rng)
+        if self.dr.forced_pickup_det_bias_m is not None and det.valid:
+            bx, by, bz = (float(v) for v in self.dr.forced_pickup_det_bias_m)
+            det.center_xy_m = np.asarray(det.center_xy_m, dtype=np.float64) + np.array([bx, by], dtype=np.float64)
+            det.midpoint_xyz_m = np.asarray(det.midpoint_xyz_m, dtype=np.float64) + np.array([bx, by, bz], dtype=np.float64)
+            det.base_z_m = float(det.base_z_m + bz)
         self.last_bottle_detection = det
         return det
 
-    def _read_8zone_tactile(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def capture_palm_rgb(self, width: int = 160, height: int = 120) -> Optional[np.ndarray]:
+        """Render RGB frame from built-in DexH15 in-palm camera `cam_dexh15_palm` (eye-in-hand)."""
+        if not self.is_paxini:
+            return None
+        if self._palm_renderer is None or (self._palm_renderer.width, self._palm_renderer.height) != (width, height):
+            if self._palm_renderer is not None:
+                try:
+                    self._palm_renderer.close()
+                except Exception:
+                    pass
+            self._palm_renderer = mujoco.Renderer(self.model, height=height, width=width)
+        self._palm_renderer.disable_depth_rendering()
+        self._palm_renderer.update_scene(self.data, camera="cam_dexh15_palm")
+        rgb = self._palm_renderer.render().copy()
+        self.last_palm_rgb = rgb
+        return rgb
+
+    def _read_tactile_full(
+        self,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """
-        Read strictly the 8 real RH5DG2 tactile zones (5 fingertip sensors + 3 palm sub-zones).
-        Returns (touch_normal_5, touch_tangential_5, palm_normal_3) before sensor noise.
-        Order:
-          fingertips: [pinky, ring, middle, index, thumb] (TouchState.msg)
-          palm:       [thumb_side, center, pinky_side]    (palm_mapping.json)
+        Read fingertip & palm tactile forces plus physically grounded per-fingertip Center of Pressure
+        (u, v) in [-1, 1], active pad coverage fraction, and local 2-axis shear force (fx, fy).
+        Order: fingertips [pinky, ring, middle, index, thumb], palm [thumb_side, center, pinky_side].
         """
         fn_5 = np.zeros(5, dtype=np.float64)
         ft_5 = np.zeros(5, dtype=np.float64)
         palm_3 = np.zeros(3, dtype=np.float64)
+        shear_52 = np.zeros((5, 2), dtype=np.float64)
+        cop_num_52 = np.zeros((5, 2), dtype=np.float64)
+        cop_w_5 = np.zeros(5, dtype=np.float64)
+        con_cnt_5 = np.zeros(5, dtype=np.float64)
+
         tip_order = ("pinky", "ring", "middle", "index", "thumb")
         tip_gid_to_idx = {self.tip_geom_ids[k]: i for i, k in enumerate(tip_order)}
+        # Measured PX6AX-GEN3 fingertip collision geom half-extents (m): (lateral_y, axial_z)
+        pad_half_yz = (
+            (0.0077, 0.0110),
+            (0.0077, 0.0110),
+            (0.0077, 0.0110),
+            (0.0077, 0.0110),
+            (0.0132, 0.0204),
+        )
 
         palm_pos = self.data.xpos[self.hand_base_bid]
         palm_rot = self.data.xmat[self.hand_base_bid].reshape(3, 3)
@@ -1188,25 +1355,87 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
             b1, b2 = int(self.model.geom_bodyid[g1]), int(self.model.geom_bodyid[g2])
             if not ((b1 in self.bottle_body_set) ^ (b2 in self.bottle_body_set)):
                 continue
-            hand_g = g2 if (b1 in self.bottle_body_set) else g1
+            bottle_is_g1 = b1 in self.bottle_body_set
+            hand_g = g2 if bottle_is_g1 else g1
             mujoco.mj_contactForce(self.model, self.data, ci, cforce)
             fn = max(0.0, float(cforce[0]))
             ft = float(np.hypot(cforce[1], cforce[2]))
 
             if hand_g in tip_gid_to_idx:
                 idx = tip_gid_to_idx[hand_g]
-                fn_5[idx] += fn
-                ft_5[idx] += ft
+                R_con = con.frame.reshape(3, 3).T  # columns = [normal(1->2), tan1, tan2] in world
+                f_on_hand_world = (R_con @ cforce[:3]) * (1.0 if bottle_is_g1 else -1.0)
+
+                if self.is_paxini and self._paxini_tac_frames is not None:
+                    # Strictly align with official PaXini URDF `*_tactile_link_0` frame:
+                    #   +X_tac = lateral u in [-1, 1], +Y_tac = proximal->distal v in [-1, 1], +Z_tac = outward palmar normal!
+                    bid_t, p_off_t, R_off_t, cx_t, cy_t, hx_t, hy_t = self._paxini_tac_frames[idx]
+                    R_b = self.data.xmat[bid_t].reshape(3, 3)
+                    p_b = self.data.xpos[bid_t]
+                    R_tac_w = R_b @ R_off_t
+                    p_tac_w = p_b + R_b @ p_off_t
+                    p_tac = R_tac_w.T @ (con.pos - p_tac_w)
+                    u_loc = float(np.clip((p_tac[0] - cx_t) / hx_t, -1.0, 1.0))
+                    v_loc = float(np.clip((p_tac[1] - cy_t) / hy_t, -1.0, 1.0))
+                    f_loc = R_tac_w.T @ f_on_hand_world
+
+                    pad_gain = 1.0
+                    if self.dr.tactile_directional_pad_mask:
+                        # PX6AX-GEN3 curved elastomer wraps the palmar +Z_tac dome (4-finger max +6.3 mm, thumb +12.5 mm);
+                        # contacts striking the side rim (>1.02) or non-palmar back shell (Z_tac < z_back_th) drop into blindspot!
+                        radial_edge = float(np.hypot(u_loc, v_loc))
+                        z_back_th = 0.0015 if idx == 4 else 0.0008
+                        if p_tac[2] < z_back_th:
+                            pad_gain = max(0.0, 0.15 * max(0.0, (p_tac[2] + 0.002) / (z_back_th + 0.002)))
+                        elif radial_edge > 1.02:
+                            pad_gain = max(0.0, 1.0 - 2.2 * (radial_edge - 1.02))
+
+                    fn_eff = fn * pad_gain
+                    ft_eff = ft * pad_gain
+                    fn_5[idx] += fn_eff
+                    ft_5[idx] += ft_eff
+                    shear_52[idx, 0] += float(f_loc[0]) * pad_gain
+                    shear_52[idx, 1] += float(f_loc[1]) * pad_gain
+                else:
+                    gp = self.data.geom_xpos[hand_g]
+                    gR = self.data.geom_xmat[hand_g].reshape(3, 3)
+                    p_loc = gR.T @ (con.pos - gp)
+                    hy, hz = pad_half_yz[idx]
+                    u_loc = float(np.clip(p_loc[1] / hy, -1.0, 1.0))
+                    v_loc = float(np.clip(p_loc[2] / hz, -1.0, 1.0))
+                    f_loc = gR.T @ f_on_hand_world
+                    fn_eff = fn
+                    ft_eff = ft
+                    fn_5[idx] += fn_eff
+                    ft_5[idx] += ft_eff
+                    shear_52[idx, 0] += float(f_loc[1])
+                    shear_52[idx, 1] += float(f_loc[2])
+
+                if fn_eff > 0.05:
+                    cop_num_52[idx, 0] += fn_eff * u_loc
+                    cop_num_52[idx, 1] += fn_eff * v_loc
+                    cop_w_5[idx] += fn_eff
+                    con_cnt_5[idx] += 1.0
             elif hand_g == self.palm_geom_id:
-                # Project contact point into right_hand_base frame: +Y_h is thumb/index side, -Y_h is pinky side
                 p_local = palm_rot.T @ (con.pos - palm_pos)
                 y_loc = float(p_local[1])
                 if y_loc > 0.010:
-                    palm_3[0] += fn  # thumb_side
+                    palm_3[0] += fn
                 elif y_loc < -0.010:
-                    palm_3[2] += fn  # pinky_side
+                    palm_3[2] += fn
                 else:
-                    palm_3[1] += fn  # center
+                    palm_3[1] += fn
+
+        cop_52 = np.zeros((5, 2), dtype=np.float64)
+        for i in range(5):
+            if cop_w_5[i] >= 0.15:
+                cop_52[i] = np.clip(cop_num_52[i] / cop_w_5[i], -1.0, 1.0)
+        # Approximate active taxel coverage fraction in [0, 1] from normal force & multi-contact footprint
+        cov_5 = np.clip(0.08 * con_cnt_5 + 0.045 * fn_5, 0.0, 1.0) * (fn_5 >= 0.15)
+        return fn_5, ft_5, palm_3, cop_52, cov_5, shear_52
+
+    def _read_8zone_tactile(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        fn_5, ft_5, palm_3, _, _, _ = self._read_tactile_full()
         return fn_5, ft_5, palm_3
 
     def read_all_finger_forces(self) -> Dict[str, Tuple[float, float]]:
@@ -1253,16 +1482,23 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
         ee_wrench = self._read_ee_wrench_base()
 
         q_hand = np.array([float(self.data.qpos[a]) for a in self.hand_qpos_adr], dtype=np.float64)
-        fn_5, ft_5, palm_3 = self._read_8zone_tactile()
+        fn_5, ft_5, palm_3, cop_52, cov_5, shear_52 = self._read_tactile_full()
 
         # Apply realistic sensor noise/bias/gain & optional dead tactile pads under Domain Randomization
         if self.dr.enabled:
             fn_5 = np.maximum(0.0, fn_5 * self.episode_tactile_gain[:5] + self.episode_tactile_bias[:5] + self.rng.normal(0.0, self.dr.tactile_noise_std_n, size=5))
             ft_5 = np.maximum(0.0, ft_5 * self.episode_tactile_gain[:5] + self.rng.normal(0.0, 0.5 * self.dr.tactile_noise_std_n, size=5))
-            palm_3 = np.maximum(0.0, palm_3 * self.episode_tactile_gain[5:8] + self.episode_tactile_bias[5:8] + self.rng.normal(0.0, self.dr.tactile_noise_std_n, size=3))
+            shear_52 = shear_52 * self.episode_tactile_gain[:5, None] + self._aux_rng.normal(0.0, 0.35 * self.dr.tactile_noise_std_n, size=(5, 2))
+            if self.is_paxini:
+                palm_3 = np.zeros(3, dtype=np.float64)  # Real DexH15 has NO palm tactile sensor!
+            else:
+                palm_3 = np.maximum(0.0, palm_3 * self.episode_tactile_gain[5:8] + self.episode_tactile_bias[5:8] + self.rng.normal(0.0, self.dr.tactile_noise_std_n, size=3))
             if np.any(self.episode_dead_pads):
                 fn_5[self.episode_dead_pads[:5]] = 0.0
                 ft_5[self.episode_dead_pads[:5]] = 0.0
+                shear_52[self.episode_dead_pads[:5]] = 0.0
+                cop_52[self.episode_dead_pads[:5]] = 0.0
+                cov_5[self.episode_dead_pads[:5]] = 0.0
                 palm_3[self.episode_dead_pads[5:8]] = 0.0
             ee_wrench[:3] += self.rng.normal(0.0, self.dr.wrist_force_noise_std_n, size=3)
             if self.dr.wrist_force_bias_std_n > 0.0:
@@ -1275,7 +1511,7 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
                 ee_wrench[0] += rip * float(np.sin(ph))
                 ee_wrench[1] += rip * float(np.cos(0.83 * ph + 0.7))
                 ee_wrench[2] += rip * float(np.sin(1.17 * ph + 1.4))
-            q_hand += self.rng.normal(0.0, self.dr.hand_angle_noise_std_rad, size=13)
+            q_hand += self.rng.normal(0.0, self.dr.hand_angle_noise_std_rad, size=self.n_hand_joints)
             # Optional realistic RS-485 zero-order-hold polling (e.g. touch @ 1.5-3 Hz, angle @ 5 Hz!)
             if self.dr.touch_update_hz > 0.0:
                 t_per = 1.0 / float(self.dr.touch_update_hz)
@@ -1303,6 +1539,19 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
                 w_del = max(0.0, w_del + float(self.rng.normal(0.0, self.dr.camera_width_noise_std_mm)))
             cam_w = w_del
 
+        palm_rgb: Optional[np.ndarray] = None
+        if self.is_paxini and self.enable_palm_camera:
+            # Render built-in palm UVC camera ONLY while bottle is upright on tabletop & hand is near pickup zone
+            # (bottle_root sits at the nozzle ~225 mm above tabletop when upright -> rot_b[2,2] < -0.35!)
+            b_pos = self.data.xpos[self.bottle_bid]
+            rot_b_z = float(self.data.xmat[self.bottle_bid].reshape(3, 3)[2, 2])
+            if (
+                rot_b_z < -0.35
+                and float(b_pos[2]) < (self.cfg.pickup_table_z_m + self.dr.table_z_mismatch_m + 0.275)
+                and float(np.linalg.norm(ee_pos[:2] - b_pos[:2])) < 0.42
+            ):
+                palm_rgb = self.capture_palm_rgb(width=320, height=240)
+
         return RobotObservation(
             timestamp_s=self.sim_time_s,
             q_arm=q_arm,
@@ -1318,6 +1567,10 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
             bottle_detection=self.last_bottle_detection,
             third_person_rgb=self.last_tp_rgb,
             third_person_depth_m=self.last_tp_depth_m,
+            palm_rgb=palm_rgb,
+            touch_cop_uv=cop_52 if self.is_paxini else None,
+            touch_active_taxels=cov_5 if self.is_paxini else None,
+            touch_shear_xy_n=shear_52 if self.is_paxini else None,
             arm_valid=True,
             hand_valid=True,
             touch_valid=True,
@@ -1343,13 +1596,18 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
         Strictly quantizes & clamps RH5DG2 commands through `RH5DG2JointMapper` so sim actuators
         experience the EXACT same 0.1-degree quantization & hardware range limits as real RH5DG2!
         """
-        # Enforce hardware quantization & range limits identically to real RH5DG2!
+        # Enforce hardware quantization & range limits identically to real hand (RH5DG2 or GMH15-E)!
         q_hand_cmd = np.asarray(action.q_hand_target_rad, dtype=np.float64).copy()
         raw_cmd, _ = self.hand_mapper.rad_to_raw(q_hand_cmd, skip_mask=action.hand_skip_mask, clamp=True)
         q_hand_exec = self.last_hand_ctrl.copy()
-        for i in range(13):
-            if int(raw_cmd[i]) != -1:
-                q_hand_exec[i] = (float(raw_cmd[i]) - self.hand_mapper.zero_raw[i]) * self.hand_mapper.directions[i] * (np.pi / 1800.0)
+        if self.is_paxini:
+            for i in range(self.n_hand_act):
+                if int(raw_cmd[i]) != -1:
+                    q_hand_exec[i] = float(raw_cmd[i]) / float(self.hand_mapper.scale_to_raw[i])
+        else:
+            for i in range(13):
+                if int(raw_cmd[i]) != -1:
+                    q_hand_exec[i] = (float(raw_cmd[i]) - self.hand_mapper.zero_raw[i]) * self.hand_mapper.directions[i] * (np.pi / 1800.0)
 
         q_arm_exec = np.clip(np.asarray(action.q_arm_target, dtype=np.float64), self.kin.lower, self.kin.upper)
 
@@ -1365,7 +1623,7 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
         self.last_arm_ctrl = q_arm_use.copy()
         self.last_hand_ctrl = q_hand_use.copy()
 
-        for i in range(13):
+        for i in range(self.n_hand_act):
             self.data.ctrl[self.hand_act_ids[i]] = q_hand_use[i]
 
         # Estimate wiping disturbance from actual nozzle motion during active coating
@@ -1557,6 +1815,12 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
             except Exception:
                 pass
             self._tp_renderer = None
+        if self._palm_renderer is not None:
+            try:
+                self._palm_renderer.close()
+            except Exception:
+                pass
+            self._palm_renderer = None
         if self._rgb_renderer is not None:
             try:
                 self._rgb_renderer.close()

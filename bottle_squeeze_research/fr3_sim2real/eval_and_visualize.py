@@ -32,7 +32,7 @@ import mujoco
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from .config import PACKAGE_DIR, WorkcellConfig
+from .config import DEFAULT_WORKCELL_CONFIG, PACKAGE_DIR, WorkcellConfig
 from .deploy_real import run_episode
 from .fr3_rh5dg2_scene import DomainRandomizationConfig, MuJoCoFR3RH5DG2Backend
 from .policies import PickAndCoatBottlePolicy, Sim2RealBottlePolicy
@@ -202,12 +202,18 @@ def render_evaluation_dashboard(
     canvas = Image.new("RGB", (W, H), (245, 247, 250))
     draw = ImageDraw.Draw(canvas)
 
+    is_paxini = getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15"
     draw.rectangle([0, 0, W, 64], fill=(18, 45, 66))
+    banner_txt = (
+        "Franka FR3 (7-DoF) + PaXini DexH15 (GMH15-E, 7电机/15关节) 软瓶涂布 Sim-to-Real 闭环评测总表（5指尖触觉+磁编 + FR3称重 + 20 Hz）"
+        if is_paxini
+        else "Franka FR3 (7-DoF) + RH5DG2 (13-DoF) 软瓶涂布 Sim-to-Real 闭环评测总表（8触觉垫 + FR3称重 + 20 Hz 零特权状态）"
+    )
     draw.text(
         (24, 15),
-        "Franka FR3 (7-DoF) + RH5DG2 (13-DoF) 软瓶涂布 Sim-to-Real 闭环评测总表（8触觉垫 + FR3称重 + 20 Hz 零特权状态）",
+        banner_txt,
         fill=(255, 255, 255),
-        font=_load_font(22),
+        font=_load_font(20 if is_paxini else 22),
     )
 
     # Panel (a): Bead width along L-corner arc (35% fill, noisy 8-pad DR!)
@@ -224,7 +230,9 @@ def render_evaluation_dashboard(
     _draw_line_chart(
         canvas,
         (20, 82, 730, 505),
-        "(a) L 型圆角沿程线宽对比（35% 余量, 8触觉垫含真实噪声）",
+        "(a) L 型圆角沿程线宽对比（35% 余量, 5指尖 PX6AX-GEN3 含真实噪声）"
+        if is_paxini
+        else "(a) L 型圆角沿程线宽对比（35% 余量, 8触觉垫含真实噪声）",
         xs, ys, lbls, st_cols,
         y_lim=(0.0, 16.0),
         x_label="路径弧长 s (mm)",
@@ -239,7 +247,7 @@ def render_evaluation_dashboard(
     _draw_line_chart(
         canvas,
         (750, 82, 1460, 505),
-        f"(b) 8触觉垫盲态内压估计精度 (RMSE={strategy_metrics['sim2real_neural']['est_p_rmse_kpa']:.2f} kPa, 含终点回吸)",
+        f"(b) {'5指尖触觉+磁编' if is_paxini else '8触觉垫'}盲态内压估计精度 (RMSE={strategy_metrics['sim2real_neural']['est_p_rmse_kpa']:.2f} kPa, 含终点回吸)",
         [t_arr, t_arr],
         [lg_nn["true_p_kpa"], lg_nn["est_p_kpa"]],
         ["真实瓶内表压 ΔP (仅仿真真值)", "Sim2Real 神经估计 ΔP_hat (仅外部触觉+关节角)"],
@@ -313,12 +321,21 @@ def render_evaluation_dashboard(
 
     # Hardware-readiness footnote
     y_note = y_row + 18
-    notes = [
-        "• 机械臂: 真实 fr3.urdf 7-DoF (franky.Affine + CartesianImpedance / Joint)",
-        "• 灵巧手: 真实 RH5DG2 13-DoF + 5连动，100% 满足 registers.hpp 硬件限位",
-        "• 观测量: 仅用 5指尖+3掌垫触觉、13路关节角、FR3 腕力称重 (零特权信息)",
-        "• 上真机: deploy_real.py --mode live --fr3-ip <IP> --auto-approach",
-    ]
+    notes = (
+        [
+            "• 机械臂: 真实 fr3.urdf 7-DoF + 17.5mm PPA-CF 转接法兰 (franky.Affine)",
+            "• 灵巧手: 真实 PaXini DexH15 (GMH15-E) 7电机/15关节, 100% 满足 [0,10000] 限位",
+            "• 观测量: 仅用 5指尖 PX6AX-GEN3 触觉(无掌心)+15路关节角+FR3称重 (零特权)",
+            "• 上真机: deploy_real.py --config workcell_config_paxini_h15.json --mode dry-run",
+        ]
+        if is_paxini
+        else [
+            "• 机械臂: 真实 fr3.urdf 7-DoF (franky.Affine + CartesianImpedance / Joint)",
+            "• 灵巧手: 真实 RH5DG2 13-DoF + 5连动，100% 满足 registers.hpp 硬件限位",
+            "• 观测量: 仅用 5指尖+3掌垫触觉、13路关节角、FR3 腕力称重 (零特权信息)",
+            "• 上真机: deploy_real.py --mode live --fr3-ip <IP> --auto-approach",
+        ]
+    )
     for line in notes:
         draw.text((tx0 + 16, y_note), line, fill=(55, 70, 85), font=_load_font(13))
         y_note += 24
@@ -395,10 +412,11 @@ def render_hd_demo_video_and_storyboard(
             draw.line([(640, 0), (640, 480)], fill=(230, 236, 242), width=3)
 
             # Camera badges
+            hand_tag = "PaXini DexH15 (7电机/15自由度)" if getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15" else "RH5DG2 (13-DoF)"
             draw.rectangle([12, 10, 265, 38], fill=(15, 28, 44))
             draw.text((22, 14), "全景: Franka FR3 (7-DoF) 工作台", fill=(235, 245, 255), font=f_small)
-            draw.rectangle([652, 10, 925, 38], fill=(15, 28, 44))
-            draw.text((662, 14), "特写: RH5DG2 (13-DoF) 持-挤解耦", fill=(235, 245, 255), font=f_small)
+            draw.rectangle([652, 10, 960, 38], fill=(15, 28, 44))
+            draw.text((662, 14), f"特写: {hand_tag} 持-挤解耦", fill=(235, 245, 255), font=f_small)
 
             # Bottom HUD
             p_label = phase_cn.get(act.phase, act.phase)
@@ -419,18 +437,27 @@ def render_hd_demo_video_and_storyboard(
                 font=f_hud,
             )
 
-            # Right-side live 8-zone tactile bar chart (exact TouchState pads!)
+            # Right-side live tactile bar chart (5-tip PX6AX-GEN3 for DexH15; 8-zone for RH5DG2)
             bx0 = 960
-            draw.text((bx0, 492), "8区真实触觉力 (N): 5指尖 + 3掌垫", fill=(180, 215, 235), font=f_small)
-            t_vals = np.concatenate([obs.touch_normal_n, obs.palm_normal_n])
-            t_lbls = ["小", "无", "中", "食", "拇", "P1", "P2", "P3"]
+            is_px_vid = getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15"
+            if is_px_vid:
+                draw.text((bx0, 492), "5指尖 PX6AX-GEN3 触觉 (N) [无掌心]", fill=(180, 215, 235), font=f_small)
+                t_vals = obs.touch_normal_n
+                t_lbls = ["小", "无", "中", "食", "拇"]
+                bar_step = 56
+            else:
+                draw.text((bx0, 492), "8区真实触觉力 (N): 5指尖 + 3掌垫", fill=(180, 215, 235), font=f_small)
+                t_vals = np.concatenate([obs.touch_normal_n, obs.palm_normal_n])
+                t_lbls = ["小", "无", "中", "食", "拇", "P1", "P2", "P3"]
+                bar_step = 38
             for i, (val, tl) in enumerate(zip(t_vals, t_lbls)):
-                x_bar = bx0 + i * 38
-                h_bar = int(np.clip(val / 22.0, 0.0, 1.0) * 56)
+                x_bar = bx0 + i * bar_step
+                h_bar = int(np.clip(val / (30.0 if is_px_vid else 22.0), 0.0, 1.0) * 56)
                 col = (45, 212, 191) if i in (0, 1) else ((251, 146, 60) if i in (2, 3, 4) else (96, 165, 250))
-                draw.rectangle([x_bar, 574 - h_bar, x_bar + 24, 574], fill=col)
-                draw.rectangle([x_bar, 518, x_bar + 24, 574], outline=(80, 96, 116), width=1)
-                draw.text((x_bar + 4, 578), tl, fill=(210, 220, 232), font=f_small)
+                bw_t = 32 if is_px_vid else 24
+                draw.rectangle([x_bar, 574 - h_bar, x_bar + bw_t, 574], fill=col)
+                draw.rectangle([x_bar, 518, x_bar + bw_t, 574], outline=(80, 96, 116), width=1)
+                draw.text((x_bar + 6, 578), tl, fill=(210, 220, 232), font=f_small)
 
             arr = np.asarray(frame_im)
             proc.stdin.write(arr.tobytes())
@@ -448,7 +475,7 @@ def render_hd_demo_video_and_storyboard(
                 story_frames["4_corner"] = ("4. 90°圆角前瞻泄压", arr.copy())
             elif act.phase == "COAT_ACTIVE" and "5_leg2" not in story_frames and s_mm >= 140.0:
                 story_frames["5_leg2"] = ("5. 弯后直线均匀涂布", arr.copy())
-            elif act.phase == "SUCKBACK_LIFT" and "6_suck" not in story_frames and act.squeeze_level <= -0.20:
+            elif act.phase == "SUCKBACK_LIFT" and "6_suck" not in story_frames and act.squeeze_level <= -0.14:
                 story_frames["6_suck"] = ("6. 主动回吸断滴抬臂", arr.copy())
 
             if pol.is_done:
@@ -470,9 +497,14 @@ def render_hd_demo_video_and_storyboard(
         cw, ch = 600, 300
         sb = Image.new("RGB", (cw * 2 + 24, ch * 3 + 96), (255, 255, 255))
         d = ImageDraw.Draw(sb)
+        sb_title = (
+            "Franka FR3 (7-DoF) + PaXini DexH15 (GMH15-E) 软瓶涂布 Sim-to-Real 全流程 6 阶段实拍"
+            if getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15"
+            else "Franka FR3 (7-DoF) + RH5DG2 (13-DoF) 软瓶涂布 Sim-to-Real 全流程 6 阶段实拍"
+        )
         d.text(
             (18, 14),
-            "Franka FR3 (7-DoF) + RH5DG2 (13-DoF) 软瓶涂布 Sim-to-Real 全流程 6 阶段实拍",
+            sb_title,
             fill=(18, 42, 64),
             font=_load_font(22),
         )
@@ -584,7 +616,7 @@ def render_pick_and_coat_demo_video_and_storyboard(
 
     det_snap = obs.bottle_detection
     try:
-        for step in range(640):
+        for step in range(740):
             act = pol.act(obs)
             env.send_action(act)
             obs = env.get_observation()
@@ -601,7 +633,8 @@ def render_pick_and_coat_demo_video_and_storyboard(
             if in_coat:
                 renderer.update_scene(env.data, camera="cam_hand_closeup")
                 img_r = renderer.render().copy()
-                r_badge = "特写视角: RH5DG2 持-挤解耦闭环涂布"
+                ht = "PaXini DexH15" if getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15" else "RH5DG2"
+                r_badge = f"特写视角: {ht} 持-挤解耦闭环涂布"
             else:
                 renderer.update_scene(env.data, camera="cam_third_person")
                 img_r = renderer.render().copy()
@@ -618,8 +651,9 @@ def render_pick_and_coat_demo_video_and_storyboard(
             draw = ImageDraw.Draw(frame_im)
             draw.line([(640, 0), (640, 480)], fill=(230, 236, 242), width=3)
 
-            draw.rectangle([12, 10, 290, 38], fill=(15, 28, 44))
-            draw.text((22, 14), "全景: FR3 (7-DoF) + RH5DG2 工作站", fill=(235, 245, 255), font=f_small)
+            ht_short = "PaXini DexH15" if getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15" else "RH5DG2"
+            draw.rectangle([12, 10, 330, 38], fill=(15, 28, 44))
+            draw.text((22, 14), f"全景: FR3 (7-DoF) + {ht_short} 工作站", fill=(235, 245, 255), font=f_small)
             if not has_overlay:
                 draw.rectangle([652, 10, 965, 38], fill=(15, 28, 44))
                 draw.text((662, 14), r_badge, fill=(235, 245, 255), font=f_small)
@@ -642,25 +676,41 @@ def render_pick_and_coat_demo_video_and_storyboard(
                     f"第三视角检测瓶心 XY=({pol.detected_xy[0]*1000:5.1f}, {pol.detected_xy[1]*1000:6.1f}) mm "
                     f"(粗标定误差 {det_err_mm:4.1f} mm)  |  姿态={'立置' if pol.detected_upright else '倒置'}"
                 )
-                line2 = (
-                    f"触觉抓握确认={'已锁紧' if pol.grasp_verified else '进行中'}  |  "
-                    f"持握 h={act.hold_level:.2f}  |  挤压 s={act.squeeze_level:+.2f}  |  "
-                    f"指尖总力={obs.touch_normal_n.sum():4.1f} N  掌垫力={obs.palm_normal_n.sum():4.1f} N"
-                )
+                if getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15":
+                    line2 = (
+                        f"触觉抓握确认={'已锁紧' if pol.grasp_verified else '进行中'}  |  "
+                        f"持握 h={act.hold_level:.2f}  |  挤压 s={act.squeeze_level:+.2f}  |  "
+                        f"5指尖 PX6AX 总力={obs.touch_normal_n.sum():4.1f} N (无掌心)"
+                    )
+                else:
+                    line2 = (
+                        f"触觉抓握确认={'已锁紧' if pol.grasp_verified else '进行中'}  |  "
+                        f"持握 h={act.hold_level:.2f}  |  挤压 s={act.squeeze_level:+.2f}  |  "
+                        f"指尖总力={obs.touch_normal_n.sum():4.1f} N  掌垫力={obs.palm_normal_n.sum():4.1f} N"
+                    )
             draw.text((20, 526), line1, fill=(232, 238, 246), font=f_hud)
             draw.text((20, 554), line2, fill=(195, 210, 226), font=f_hud)
 
             bx0 = 960
-            draw.text((bx0, 492), "8区真实触觉力 (N): 5指尖 + 3掌垫", fill=(180, 215, 235), font=f_small)
-            t_vals = np.concatenate([obs.touch_normal_n, obs.palm_normal_n])
-            t_lbls = ["小", "无", "中", "食", "拇", "P1", "P2", "P3"]
+            is_px_vid2 = getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15"
+            if is_px_vid2:
+                draw.text((bx0, 492), "5指尖 PX6AX-GEN3 触觉 (N) [无掌心]", fill=(180, 215, 235), font=f_small)
+                t_vals = obs.touch_normal_n
+                t_lbls = ["小", "无", "中", "食", "拇"]
+                bar_step = 56
+            else:
+                draw.text((bx0, 492), "8区真实触觉力 (N): 5指尖 + 3掌垫", fill=(180, 215, 235), font=f_small)
+                t_vals = np.concatenate([obs.touch_normal_n, obs.palm_normal_n])
+                t_lbls = ["小", "无", "中", "食", "拇", "P1", "P2", "P3"]
+                bar_step = 38
             for i, (val, tl) in enumerate(zip(t_vals, t_lbls)):
-                x_bar = bx0 + i * 38
-                h_bar = int(np.clip(val / 22.0, 0.0, 1.0) * 56)
+                x_bar = bx0 + i * bar_step
+                h_bar = int(np.clip(val / (30.0 if is_px_vid2 else 22.0), 0.0, 1.0) * 56)
                 col = (45, 212, 191) if i in (0, 1) else ((251, 146, 60) if i in (2, 3, 4) else (96, 165, 250))
-                draw.rectangle([x_bar, 574 - h_bar, x_bar + 24, 574], fill=col)
-                draw.rectangle([x_bar, 518, x_bar + 24, 574], outline=(80, 96, 116), width=1)
-                draw.text((x_bar + 4, 578), tl, fill=(210, 220, 232), font=f_small)
+                bw_t = 32 if is_px_vid2 else 24
+                draw.rectangle([x_bar, 574 - h_bar, x_bar + bw_t, 574], fill=col)
+                draw.rectangle([x_bar, 518, x_bar + bw_t, 574], outline=(80, 96, 116), width=1)
+                draw.text((x_bar + 6, 578), tl, fill=(210, 220, 232), font=f_small)
 
             arr = np.asarray(frame_im)
             proc.stdin.write(arr.tobytes())
@@ -679,7 +729,7 @@ def render_pick_and_coat_demo_video_and_storyboard(
                 story_frames["5_flip"] = ("5. 180° 腕部顺滑翻转倒置", arr.copy())
             elif act.phase == "COAT_ACTIVE" and "6_coat" not in story_frames and s_mm >= 85.0:
                 story_frames["6_coat"] = ("6. FR3称重 + L型圆角涂布", arr.copy())
-            elif act.phase == "SUCKBACK_LIFT" and "7_suck" not in story_frames and act.squeeze_level <= -0.20:
+            elif act.phase == "SUCKBACK_LIFT" and "7_suck" not in story_frames and act.squeeze_level <= -0.14:
                 story_frames["7_suck"] = ("7. 主动负压回吸断滴抬臂", arr.copy())
             elif act.phase in ("RETURN_RELEASE", "DONE") and "8_return" not in story_frames and (act.phase == "DONE" or pol.phase_t >= 0.75):
                 story_frames["8_return"] = ("8. 翻转立回桌面平稳释放", arr.copy())
@@ -703,9 +753,14 @@ def render_pick_and_coat_demo_video_and_storyboard(
         rows_n = (len(keys) + 1) // 2
         sb = Image.new("RGB", (cw * 2 + 24, ch * rows_n + 96), (255, 255, 255))
         d = ImageDraw.Draw(sb)
+        sb8_title = (
+            "Franka FR3 + PaXini DexH15 + 第三视角 RGB-D 全自主抓瓶-翻转-称重-涂覆-放回 8 阶段实拍"
+            if getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15"
+            else "Franka FR3 + RH5DG2 + 第三视角 RGB-D 全自主抓瓶-翻转-称重-涂覆-放回 8 阶段实拍"
+        )
         d.text(
             (18, 14),
-            "Franka FR3 + RH5DG2 + 第三视角 RGB-D 全自主抓瓶-翻转-称重-涂覆-放回 8 阶段实拍",
+            sb8_title,
             fill=(18, 42, 64),
             font=_load_font(22),
         )
@@ -723,14 +778,22 @@ def render_pick_and_coat_demo_video_and_storyboard(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Evaluate & Visualize FR3+RH5DG2 Sim-to-Real Policy")
-    parser.add_argument("--checkpoint", type=Path, default=PACKAGE_DIR / "checkpoints/sim2real_tactile_policy.pt")
+    parser = argparse.ArgumentParser(description="Evaluate & Visualize FR3+(RH5DG2|PaXini DexH15) Sim-to-Real Policy")
+    parser.add_argument("--config", type=Path, default=DEFAULT_WORKCELL_CONFIG)
+    parser.add_argument("--checkpoint", type=Path, default=None)
+    parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--skip-video", action="store_true")
     args = parser.parse_args()
 
-    cfg = WorkcellConfig.load()
+    cfg = WorkcellConfig.load(args.config)
+    is_paxini = getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15"
+    ckpt = args.checkpoint if args.checkpoint is not None else Path(cfg.policy_checkpoint)
+    out_dir = args.out_dir if args.out_dir is not None else (PACKAGE_DIR / ("results_paxini_h15" if is_paxini else "results"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    args.checkpoint = ckpt
+    hand_desc = "PaXini DexH15 (7-motor/15-joint GMH15-E)" if is_paxini else "13-DoF RH5DG2"
     print("=" * 84)
-    print("[Sim2Real Eval] Full 7-DoF FR3 + 13-DoF RH5DG2 Soft Bottle Closed-Loop Evaluation")
+    print(f"[Sim2Real Eval] Full 7-DoF FR3 + {hand_desc} Soft Bottle Closed-Loop Evaluation")
     print("=" * 84)
 
     # 1. Strategy benchmark under realistic DR tactile/weighing noise (unseen 35% fill, mu=1.0, kw=1.15)
@@ -892,17 +955,30 @@ def main():
         "generalization_matrix": {k: v for k, v in gen_results},
         "autonomous_pickup_benchmark": pickup_results,
     }
-    out_json = RESULTS_DIR / "eval_summary.json"
+    out_json = out_dir / "eval_summary.json"
     out_json.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"\n[Saved] Benchmark summary JSON -> {out_json}")
 
     render_evaluation_dashboard(
-        strategy_logs, strategy_metrics, gen_results, cfg, RESULTS_DIR / "fig_fr3_sim2real_benchmark.png"
+        strategy_logs, strategy_metrics, gen_results, cfg, out_dir / "fig_fr3_sim2real_benchmark.png"
     )
 
     if not args.skip_video:
-        render_hd_demo_video_and_storyboard(cfg, args.checkpoint, fill_ratio=0.40)
-        render_pick_and_coat_demo_video_and_storyboard(cfg, args.checkpoint, fill_ratio=0.50)
+        tag_vid = "paxini_h15" if is_paxini else "rh5dg2"
+        render_hd_demo_video_and_storyboard(
+            cfg,
+            args.checkpoint,
+            fill_ratio=0.40,
+            out_mp4=out_dir / f"fr3_{tag_vid}_sim2real_demo.mp4",
+            out_story=out_dir / "fig_fr3_sim2real_storyboard.png",
+        )
+        render_pick_and_coat_demo_video_and_storyboard(
+            cfg,
+            args.checkpoint,
+            fill_ratio=0.50,
+            out_mp4=out_dir / f"fr3_{tag_vid}_pick_and_coat_demo.mp4",
+            out_story=out_dir / "fig_fr3_pick_and_coat_storyboard.png",
+        )
 
 
 if __name__ == "__main__":

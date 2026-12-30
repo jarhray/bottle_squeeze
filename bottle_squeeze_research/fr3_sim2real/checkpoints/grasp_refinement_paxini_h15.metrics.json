@@ -1,0 +1,9 @@
+{
+  "n_samples": 1500.0,
+  "val_acc_pct": 88.15,
+  "val_healthy_false_regrasp_pct": 9.09,
+  "val_bad_grasp_recall_pct": 89.12,
+  "val_lat_mae_mm": 7.9,
+  "val_depth_mae_mm": 5.13,
+  "val_z_mae_mm": 4.91
+}

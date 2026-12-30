@@ -43,7 +43,16 @@ from .fr3_kinematics_mj import (
     to_franky_affine,
     try_import_franky,
 )
-from .robot_interface import RH5DG2JointMapper, RobotAction, RobotBackend, RobotObservation
+from .robot_interface import (
+    PaxiniH15MotorMapper,
+    RH5DG2JointMapper,
+    RobotAction,
+    RobotBackend,
+    RobotObservation,
+    compute_paxini_327_tactile_summary,
+    compute_paxini_press_position_tactile_summary,
+    create_hand_mapper,
+)
 from .third_person_perception import (
     BottleDetection3D,
     CameraCalibration,
@@ -279,15 +288,18 @@ class _LiveCameraVideoRecorder:
         except Exception:
             pass
 
-        # 5. Touch summary
+        # 5. Touch summary (works for both RH5DG2 ROS 2 TouchState and PaXini DexH15 SDK)
         touch_str = ""
-        with self._backend._ros_lock:
-            ts = self._backend._touch_msg
-        if ts is not None and getattr(ts, "valid", False):
-            f_sum = float(np.sum(ts.normal_force_n))
-            pr = list(ts.palm_raw)
-            p_sum = float(pr[0] + pr[3] + pr[6]) * 0.01
-            touch_str = f"Touch={f_sum:.1f}N Palm={p_sum:.1f}N"
+        if hasattr(self._backend, "get_hud_touch_summary"):
+            touch_str = self._backend.get_hud_touch_summary()
+        else:
+            with self._backend._ros_lock:
+                ts = self._backend._touch_msg
+            if ts is not None and getattr(ts, "valid", False):
+                f_sum = float(np.sum(ts.normal_force_n))
+                pr = list(ts.palm_raw)
+                p_sum = float(pr[0] + pr[3] + pr[6]) * 0.01
+                touch_str = f"Touch={f_sum:.1f}N Palm={p_sum:.1f}N"
 
         # 6. Top HUD banner
         dt_s = time.monotonic() - self._t0
@@ -1173,33 +1185,59 @@ class DryRunHardwareBackend(RobotBackend):
         save_detect_overlay: Optional[Path] = None,
         inject_gap_fault_at_step: Optional[int] = None,
         realtime_sleep: bool = False,
+        plate_z_offset_m: float = 0.0,
+        plate_pitch_deg: float = 0.0,
+        plate_roll_deg: float = 0.0,
     ):
-        from .fr3_rh5dg2_scene import DomainRandomizationConfig, MuJoCoFR3RH5DG2Backend
-
         self.cfg = cfg
         self.start_mode = start_mode
         self.franky = try_import_franky()
-        self.hand_mapper = RH5DG2JointMapper(cfg.side)
-        self.sim = MuJoCoFR3RH5DG2Backend(
-            cfg=cfg,
-            fill_ratio=fill_ratio,
-            viscosity_scale=viscosity_scale,
-            wall_stiffness_scale=wall_stiffness_scale,
-            dr_cfg=DomainRandomizationConfig(enabled=enable_dr),
-            enable_camera=True,
-            update_visuals=False,
-            start_mode=start_mode,
-            bottle_pickup_xy=bottle_pickup_xy,
-        )
-        if bottle_yaw_rad is not None or bottle_pickup_xy is not None:
-            self.sim.reset(
+        self.hand_mapper = create_hand_mapper(cfg)
+
+        if getattr(cfg, "task_type", "squeeze_500ml") in ("sponge_valve_50ml", "felt_chisel_120ml"):
+            from .primer_applicator_scene import MuJoCoFR3PaxiniPrimerBackend, PrimerDomainRandomizationConfig
+
+            self.sim = MuJoCoFR3PaxiniPrimerBackend(
+                cfg=cfg,
+                dr_cfg=PrimerDomainRandomizationConfig(
+                    enabled=enable_dr,
+                    plate_z_offset_m=plate_z_offset_m,
+                    plate_pitch_deg=plate_pitch_deg,
+                    plate_roll_deg=plate_roll_deg,
+                ),
+                update_visuals=False,
+                start_mode=start_mode,
+                bottle_pickup_xy=bottle_pickup_xy,
+            )
+            if bottle_yaw_rad is not None or bottle_pickup_xy is not None:
+                self.sim.reset(
+                    start_mode=start_mode,
+                    bottle_pickup_xy=bottle_pickup_xy,
+                    bottle_yaw_rad=bottle_yaw_rad,
+                )
+        else:
+            from .fr3_rh5dg2_scene import DomainRandomizationConfig, MuJoCoFR3RH5DG2Backend
+
+            self.sim = MuJoCoFR3RH5DG2Backend(
+                cfg=cfg,
                 fill_ratio=fill_ratio,
                 viscosity_scale=viscosity_scale,
                 wall_stiffness_scale=wall_stiffness_scale,
+                dr_cfg=DomainRandomizationConfig(enabled=enable_dr),
+                enable_camera=True,
+                update_visuals=False,
                 start_mode=start_mode,
                 bottle_pickup_xy=bottle_pickup_xy,
-                bottle_yaw_rad=bottle_yaw_rad,
             )
+            if bottle_yaw_rad is not None or bottle_pickup_xy is not None:
+                self.sim.reset(
+                    fill_ratio=fill_ratio,
+                    viscosity_scale=viscosity_scale,
+                    wall_stiffness_scale=wall_stiffness_scale,
+                    start_mode=start_mode,
+                    bottle_pickup_xy=bottle_pickup_xy,
+                    bottle_yaw_rad=bottle_yaw_rad,
+                )
         if save_detect_overlay is not None and start_mode == "table_upright":
             from PIL import Image
 
@@ -1259,3 +1297,677 @@ class DryRunHardwareBackend(RobotBackend):
     def stop(self) -> None:
         self.stopped = True
         self.sim.stop()
+
+
+# ---------------------------------------------------------------------------
+# Real PaXini GMH15-E / DexH15 Python SDK (`pxdex.dh15`) Client & Live FR3 Backend
+# ---------------------------------------------------------------------------
+
+# Official SDK 15-joint order: [index(0:3), middle(3:6), ring(6:9), pinky(9:12), thumb(12:15)] (deg)
+# Canonical order:             [pinky(0:3), ring(3:6), middle(6:9), index(9:12), thumb(12:15)] (rad)
+_PAXINI_SDK_JOINTS15_TO_CANONICAL = (9, 10, 11, 6, 7, 8, 3, 4, 5, 0, 1, 2, 12, 13, 14)
+
+
+class PaxiniDexH15Client:
+    """
+    Thread-safe wrapper around official PaXini `pxdex.dh15` Python SDK (`v3.9.0`):
+      - `DexH15Control` (USB `/dev/ttyACM0` or RS-485 Modbus `/dev/ttyUSB0` @ 4 Mbps)
+      - `DexH15Kinematic` (explicitly passes `hardware_version="E"` and uses `forwardKinematicParse`
+        with `getMotorPosition + getJointMagneticEncoder` to avoid the v3.9.0 `getJointPositionsAngle(..., True)` bug!)
+      - Strictly Sim-to-Real aligned tactile polling selectable via `cfg.paxini_tactile_mode`:
+          * `"resultant_plus_press"` (default, ~820 Hz USB): Mode 1 `getFingerResultantForce()` (0.39 ms) +
+            Mode 3 `getPressPositionForce()` (0.82 ms) -> exact 5-finger 3D force + physical press CoP `(u, v)`
+            aligned 1-to-1 with MuJoCo `*_tactile_link_0`!
+          * `"all_distributed"` (~218 Hz USB): Mode 1+2 `getAllTactileData()` (5 resultant + 327 taxels)
+          * `"resultant_only"` (~2537 Hz USB): Mode 1 `getFingerResultantForce()` only
+      - Optional built-in UVC palm camera (`DexH15Camera`, BGR->RGB conversion on background thread).
+    Accepts an optional `sdk_module` override for deterministic offline mock-SDK unit testing.
+    """
+
+    def __init__(
+        self,
+        cfg: WorkcellConfig,
+        sdk_module: Any = None,
+        init_motor_home: bool = False,
+        calibrate_tactile_on_connect: bool = False,
+    ):
+        self.cfg = cfg
+        self.init_motor_home = bool(init_motor_home)
+        self.calibrate_tactile_on_connect = bool(calibrate_tactile_on_connect)
+        if sdk_module is None:
+            try:
+                import pxdex.dh15 as sdk_module  # type: ignore
+            except ImportError as exc:
+                raise ImportError(
+                    "PaXini SDK `pxdex.dh15` is not installed in this Python environment. "
+                    "Install DexHandSDK (pxdex v3.9.0) before running --mode live with PaXini DexH15."
+                ) from exc
+        self.sdk = sdk_module
+        self.ctrl = self.sdk.DexH15Control()
+        self.kin = self.sdk.DexH15Kinematic()
+        self.cam = None
+        self.slave_addr: int = int(getattr(cfg, "paxini_slave_address", 0))
+        self.hw_ver: str = str(getattr(cfg, "paxini_hardware_version", "E") or "E")
+        self.conn_mode: str = str(getattr(cfg, "paxini_connection_mode", "usb")).lower()
+        self.port: str = str(getattr(cfg, "paxini_port", "/dev/ttyACM0"))
+        self.baud: int = int(getattr(cfg, "paxini_baud_rate", 4000000))
+        tmode = str(getattr(cfg, "paxini_tactile_mode", "resultant_plus_press") or "resultant_plus_press").strip().lower()
+        if tmode not in ("resultant_plus_press", "all_distributed", "resultant_only"):
+            raise ValueError(f"Unsupported paxini_tactile_mode: {tmode!r}")
+        self.tactile_mode: str = tmode
+        self.press_coord_scale_mm: float = float(getattr(cfg, "paxini_press_coord_scale_mm", 1.0))
+        c4 = getattr(cfg, "paxini_press_four_finger_center_xy_mm", (0.0, 0.0))
+        h4 = getattr(cfg, "paxini_press_four_finger_half_xy_mm", (7.65, 11.07))
+        ct = getattr(cfg, "paxini_press_thumb_center_xy_mm", (0.0, 0.0))
+        ht = getattr(cfg, "paxini_press_thumb_half_xy_mm", (13.21, 20.14))
+        sg = getattr(cfg, "paxini_press_axis_signs_uv", (1.0, 1.0))
+        self.press_four_center_xy_mm = (float(c4[0]), float(c4[1]))
+        self.press_four_half_xy_mm = (float(h4[0]), float(h4[1]))
+        self.press_thumb_center_xy_mm = (float(ct[0]), float(ct[1]))
+        self.press_thumb_half_xy_mm = (float(ht[0]), float(ht[1]))
+        self.press_axis_signs_uv = (float(sg[0]), float(sg[1]))
+        self.hand_type_enum = (
+            self.sdk.HandType.LEFT_HAND if cfg.side == "left" else self.sdk.HandType.RIGHT_HAND
+        )
+
+        self._bus_lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._stop_evt = threading.Event()
+        self._poll_thread: Optional[threading.Thread] = None
+        self._cam_thread: Optional[threading.Thread] = None
+
+        self._connected = False
+        self._q_joints_15: Optional[np.ndarray] = None
+        self._motor_pos_7: Optional[np.ndarray] = None
+        self._fn_5 = np.zeros(5, dtype=np.float64)
+        self._ft_5 = np.zeros(5, dtype=np.float64)
+        self._shear_52 = np.zeros((5, 2), dtype=np.float64)
+        self._cop_52 = np.zeros((5, 2), dtype=np.float64)
+        self._cov_5 = np.zeros(5, dtype=np.float64)
+        self._state_mono = 0.0
+        self._tactile_mono = 0.0
+        self._palm_rgb: Optional[np.ndarray] = None
+        self._palm_rgb_mono = 0.0
+        self._consecutive_bus_errs = 0
+        self._bus_fault: Optional[str] = None
+
+    def connect(self) -> None:
+        """Open USB/Modbus link, configure POSITION_CONTROL_MODE safely, start polling & palm camera."""
+        with self._bus_lock:
+            if self.conn_mode == "usb":
+                ok, addr = self.ctrl.openUsbDevice(self.port)
+                if not ok:
+                    raise HardwareSafetyError(f"Failed to open PaXini DexH15 USB device on {self.port}")
+                if self.slave_addr <= 0:
+                    self.slave_addr = int(addr)
+            else:
+                if self.slave_addr <= 0:
+                    ok, addr = self.ctrl.connectModbusAuto(self.port)
+                    if not ok:
+                        raise HardwareSafetyError(f"Failed to auto-connect PaXini DexH15 Modbus on {self.port}")
+                    self.slave_addr = int(addr)
+                else:
+                    if not self.ctrl.openModbusDevice(self.port, self.baud):
+                        raise HardwareSafetyError(f"Failed to open PaXini Modbus port {self.port} @ {self.baud}")
+                    if int(self.ctrl.initModbusDevice(self.slave_addr)) != 1:
+                        raise HardwareSafetyError(f"Failed to init PaXini Modbus slave {self.slave_addr}")
+
+            # Verify hand side if firmware reports it
+            if hasattr(self.ctrl, "getHandType"):
+                ht = self.ctrl.getHandType(self.slave_addr)
+                if ht not in (self.sdk.HandType.NONE_HAND, self.hand_type_enum):
+                    raise HardwareSafetyError(
+                        f"PaXini hand side mismatch: config expects {self.hand_type_enum}, hardware reports {ht}"
+                    )
+
+            # Mandatory GMH15-E safe control-mode sequence:
+            # 1) optional power-on homing, 2) disableMotor BEFORE setMotorControlMode, 3) velocity/current limits, 4) enable!
+            if self.init_motor_home:
+                ret_home = int(self.ctrl.initMotorPosition(self.slave_addr))
+                if ret_home != 1:
+                    raise HardwareSafetyError("PaXini DexH15 initMotorPosition failed")
+
+            if self.ctrl.isMotorEnabled(self.slave_addr):
+                self.ctrl.disableMotor(self.slave_addr)
+            if not self.ctrl.setMotorControlMode(self.slave_addr, self.sdk.ControlMode.POSITION_CONTROL_MODE):
+                raise HardwareSafetyError("PaXini DexH15 setMotorControlMode(POSITION_CONTROL_MODE) failed")
+
+            v_cap = int(np.clip(int(getattr(self.cfg, "paxini_max_velocity", 450)), 50, 1000))
+            c_cap = int(np.clip(int(getattr(self.cfg, "paxini_max_current", 550)), 100, 1000))
+            self.ctrl.setMotorMaxVelocity(self.slave_addr, self.sdk.Dex15MotorSpeed(v_cap))
+            self.ctrl.setMotorMaxCurrent(self.slave_addr, self.sdk.Dex15MotorCurrent(c_cap))
+
+            if not self.ctrl.enableMotor(self.slave_addr):
+                raise HardwareSafetyError("PaXini DexH15 enableMotor failed")
+
+            if self.calibrate_tactile_on_connect and hasattr(self.ctrl, "calibrateSensor"):
+                self.ctrl.calibrateSensor(self.slave_addr)
+
+            self._connected = True
+
+        # Perform one synchronous initial state read before launching daemon thread
+        self._poll_once()
+
+        # Connect built-in UVC palm camera if configured
+        cam_port = str(getattr(self.cfg, "paxini_camera_port", "") or "").strip()
+        if cam_port and getattr(self.cfg, "enable_palm_ibvs", True) and hasattr(self.sdk, "DexH15Camera"):
+            try:
+                cam = self.sdk.DexH15Camera()
+                cam.connectCameraDevice(cam_port)
+                cam.setCameraConfig(
+                    int(getattr(self.cfg, "paxini_camera_width", 640)),
+                    int(getattr(self.cfg, "paxini_camera_height", 480)),
+                    float(getattr(self.cfg, "paxini_camera_fps", 30.0)),
+                )
+                self.cam = cam
+                self._cam_thread = threading.Thread(target=self._cam_loop, daemon=True)
+                self._cam_thread.start()
+                print(f"[RealPaxiniH15] Connected built-in palm camera on {cam_port}", flush=True)
+            except Exception as exc:
+                print(f"[RealPaxiniH15] WARN: palm camera on {cam_port} unavailable ({exc}); running without palm IBVS.", flush=True)
+                self.cam = None
+
+        self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True)
+        self._poll_thread.start()
+        print(
+            f"[RealPaxiniH15] Connected ({self.conn_mode} {self.port}, addr={self.slave_addr}, "
+            f"hw={self.hw_ver}, tactile={self.tactile_mode}, v_cap={v_cap}, c_cap={c_cap})",
+            flush=True,
+        )
+
+    def _poll_once(self) -> None:
+        try:
+            with self._bus_lock:
+                mp = self.ctrl.getMotorPosition(self.slave_addr)
+                mp_sdk7 = [
+                    int(mp.motor1_pos),
+                    int(mp.motor2_pos),
+                    int(mp.motor3_pos),
+                    int(mp.motor4_pos),
+                    int(mp.motor5_pos),
+                    int(mp.motor6_pos),
+                    int(mp.motor7_pos),
+                ]
+                enc8 = list(self.ctrl.getJointMagneticEncoder(self.slave_addr))
+                if self.tactile_mode == "resultant_plus_press":
+                    res5 = self.ctrl.getFingerResultantForce(self.slave_addr)
+                    press30 = self.ctrl.getPressPositionForce(self.slave_addr)
+                    dist327 = None
+                elif self.tactile_mode == "resultant_only":
+                    res5 = self.ctrl.getFingerResultantForce(self.slave_addr)
+                    press30 = None
+                    dist327 = None
+                else:
+                    res5, dist327, _temps = self.ctrl.getAllTactileData(self.slave_addr)
+                    press30 = None
+
+            # Exact 15-joint FK with mandatory hardware_version="E"
+            ok_fk, deg15 = self.kin.forwardKinematicParse(
+                self.hand_type_enum, mp_sdk7, enc8, self.hw_ver, True
+            )
+            if int(ok_fk) != 1 or len(deg15) < 15:
+                raise RuntimeError(f"forwardKinematicParse failed (ret={ok_fk}, len={len(deg15)})")
+
+            q_canon_15 = np.array(
+                [math.radians(float(deg15[i])) for i in _PAXINI_SDK_JOINTS15_TO_CANONICAL],
+                dtype=np.float64,
+            )
+            # Reorder SDK motor [idx, mid, rng, pnk, t1, t2, t3] -> canonical [pnk, rng, mid, idx, t1, t2, t3]
+            mp_canon7 = np.array(
+                [mp_sdk7[3], mp_sdk7[2], mp_sdk7[1], mp_sdk7[0], mp_sdk7[4], mp_sdk7[5], mp_sdk7[6]],
+                dtype=np.int32,
+            )
+            if self.tactile_mode == "all_distributed":
+                fn_5, ft_5, shear_52, cop_52, cov_5 = compute_paxini_327_tactile_summary(res5, dist327)
+            else:
+                fn_5, ft_5, shear_52, cop_52, cov_5 = compute_paxini_press_position_tactile_summary(
+                    res5,
+                    press30,
+                    coord_scale_mm=self.press_coord_scale_mm,
+                    four_center_xy_mm=self.press_four_center_xy_mm,
+                    four_half_xy_mm=self.press_four_half_xy_mm,
+                    thumb_center_xy_mm=self.press_thumb_center_xy_mm,
+                    thumb_half_xy_mm=self.press_thumb_half_xy_mm,
+                    axis_signs_uv=self.press_axis_signs_uv,
+                )
+            now = time.monotonic()
+            with self._state_lock:
+                self._q_joints_15 = q_canon_15
+                self._motor_pos_7 = mp_canon7
+                self._fn_5 = fn_5
+                self._ft_5 = ft_5
+                self._shear_52 = shear_52
+                self._cop_52 = cop_52
+                self._cov_5 = cov_5
+                self._state_mono = now
+                self._tactile_mono = now
+                self._consecutive_bus_errs = 0
+        except Exception as exc:
+            with self._state_lock:
+                self._consecutive_bus_errs += 1
+                if self._consecutive_bus_errs >= 5:
+                    self._bus_fault = f"PaXini DexH15 bus error ({self._consecutive_bus_errs}x): {exc}"
+
+    def _poll_loop(self) -> None:
+        while not self._stop_evt.is_set():
+            t0 = time.monotonic()
+            self._poll_once()
+            rem = 0.020 - (time.monotonic() - t0)  # ~50 Hz background polling
+            if rem > 0.0:
+                self._stop_evt.wait(rem)
+
+    def _cam_loop(self) -> None:
+        while not self._stop_evt.is_set() and self.cam is not None:
+            t0 = time.monotonic()
+            try:
+                bgr = self.cam.getFrame()
+                if bgr is not None and getattr(bgr, "size", 0) > 0 and bgr.ndim == 3 and bgr.shape[2] == 3:
+                    rgb = np.ascontiguousarray(bgr[:, :, ::-1], dtype=np.uint8)
+                    with self._state_lock:
+                        self._palm_rgb = rgb
+                        self._palm_rgb_mono = time.monotonic()
+            except Exception:
+                pass
+            rem = 0.030 - (time.monotonic() - t0)  # ~30 fps
+            if rem > 0.0:
+                self._stop_evt.wait(rem)
+
+    def send_canonical_raw7(self, raw7: Sequence[int]) -> None:
+        """Send 7 canonical motor targets [pinky, ring, middle, index, t_cmc, t_mcp, t_ip] in [0, 10000]."""
+        r = [int(np.clip(int(v), 0, 10000)) for v in raw7]
+        if len(r) != 7:
+            raise ValueError(f"Expected 7 GMH15-E motor targets, got {len(r)}")
+        pos = self.sdk.Dex15MotorPosition()
+        pos.motor1_pos = r[3]  # INDEX_MOTOR
+        pos.motor2_pos = r[2]  # MIDDLE_MOTOR
+        pos.motor3_pos = r[1]  # RING_MOTOR
+        pos.motor4_pos = r[0]  # PINKY_MOTOR
+        pos.motor5_pos = r[4]  # THUMB_MOTOR_1 (CMC)
+        pos.motor6_pos = r[5]  # THUMB_MOTOR_2 (MCP)
+        pos.motor7_pos = r[6]  # THUMB_MOTOR_3 (IP)
+        with self._bus_lock:
+            ret = int(self.ctrl.setMotorTargetPosition(self.slave_addr, pos))
+        if ret != 1:
+            raise HardwareSafetyError(f"PaXini DexH15 setMotorTargetPosition rejected (ret={ret})")
+
+    def get_snapshot(self) -> Dict[str, Any]:
+        with self._state_lock:
+            return {
+                "fault": self._bus_fault,
+                "q_joints_15": None if self._q_joints_15 is None else self._q_joints_15.copy(),
+                "motor_pos_7": None if self._motor_pos_7 is None else self._motor_pos_7.copy(),
+                "fn_5": self._fn_5.copy(),
+                "ft_5": self._ft_5.copy(),
+                "shear_52": self._shear_52.copy(),
+                "cop_52": self._cop_52.copy(),
+                "cov_5": self._cov_5.copy(),
+                "state_mono": self._state_mono,
+                "tactile_mono": self._tactile_mono,
+                "palm_rgb": None if self._palm_rgb is None else self._palm_rgb.copy(),
+                "palm_rgb_mono": self._palm_rgb_mono,
+            }
+
+    def close(self, keep_grip: bool = True) -> None:
+        self._stop_evt.set()
+        if self._poll_thread is not None and self._poll_thread.is_alive():
+            self._poll_thread.join(timeout=1.5)
+        if self._cam_thread is not None and self._cam_thread.is_alive():
+            self._cam_thread.join(timeout=1.5)
+        if self.cam is not None:
+            try:
+                self.cam.releaseCameraDevice()
+            except Exception:
+                pass
+            self.cam = None
+        if self._connected:
+            try:
+                with self._bus_lock:
+                    if not keep_grip:
+                        self.ctrl.disableMotor(self.slave_addr)
+                    if self.conn_mode == "usb":
+                        self.ctrl.disconnectUsb()
+                    else:
+                        self.ctrl.disconnectModbus()
+            except Exception:
+                pass
+            self._connected = False
+
+
+class RealFR3PaxiniH15Backend(RealFR3RH5DG2Backend):
+    """
+    Production real-robot backend combining Franka FR3 (`franky`) + PaXini DexH15 (`pxdex.dh15` SDK,
+    7 motors / 15 real joints / 327-taxel PX6AX-GEN3 tactile / built-in UVC palm camera) + optional
+    third-person RealSense D455 over ROS 2.
+    """
+
+    def __init__(
+        self,
+        cfg: WorkcellConfig,
+        fr3_ip: str,
+        fr3_control_mode: str = "cartesian_impedance",
+        start_mode: str = "table_upright",
+        camera_width_topic: Optional[str] = "/bottle_vision/bead_width_mm",
+        enable_third_person_camera: bool = True,
+        save_detect_overlay: Optional[Path] = None,
+        record_video: Optional[Path] = None,
+        auto_approach: bool = False,
+        require_touch: bool = True,
+        max_state_age_s: float = 0.60,
+        paxini_sdk_module: Any = None,
+        franky_override: Any = None,
+        init_motor_home: bool = False,
+        calibrate_tactile_on_connect: bool = False,
+    ):
+        if fr3_control_mode not in ("cartesian_impedance", "cartesian", "joint"):
+            raise ValueError(f"Unsupported fr3_control_mode: {fr3_control_mode}")
+        if start_mode not in ("table_upright", "in_hand"):
+            raise ValueError(f"Unsupported start_mode: {start_mode}")
+        self.cfg = cfg
+        self.fr3_ip = fr3_ip
+        self.fr3_control_mode = fr3_control_mode
+        self.start_mode = start_mode
+        self.camera_width_topic = camera_width_topic
+        self.enable_third_person_camera = enable_third_person_camera
+        self.save_detect_overlay = Path(save_detect_overlay) if save_detect_overlay is not None else None
+        self.record_video = Path(record_video) if record_video is not None else None
+        self._overlay_saved = False
+        self._hud_phase = "INIT"
+        self._hud_detail = ""
+        self._video_recorder: Optional[_LiveCameraVideoRecorder] = None
+        self.auto_approach = auto_approach
+        self.require_touch = require_touch
+        self.max_state_age_s = max_state_age_s
+        self.dt = 1.0 / float(cfg.policy_hz)
+
+        self.hand_mapper = PaxiniH15MotorMapper(cfg.side)
+        self.tp_calib: CameraCalibration = get_third_person_calibration(cfg)
+        self.tp_detector = ThirdPersonBottleDetector(cfg, self.tp_calib)
+        self._lock_file = _ArmFileLock(fr3_ip)
+        self._lock_file.acquire()
+
+        self.franky = franky_override if franky_override is not None else try_import_franky()
+        if self.franky is None:
+            self._lock_file.release()
+            raise ImportError(
+                "franky is not installed. Run ./scripts/setup_ubuntu22_humble.sh (or pip install franky-control)."
+            )
+
+        try:
+            self.robot = self.franky.Robot(fr3_ip)
+            self.robot.relative_dynamics_factor = float(cfg.fr3_relative_dynamics)
+            self.kin = FR3Kinematics(cfg.fr3_urdf, franky_model=getattr(self.robot, "model", None))
+            self._F_T_EE = self._read_F_T_EE()
+            self._F_T_EE_inv = np.linalg.inv(self._F_T_EE)
+            self._tracker = None
+            self._issued_motion = False
+            self._last_arm_q_goal: Optional[np.ndarray] = None
+
+            self._ros_lock = threading.RLock()
+            self._hand_state_msg = None
+            self._touch_msg = None
+            self._cam_width_mm: Optional[float] = None
+            self._cam_mono = 0.0
+            self._tp_rgb: Optional[np.ndarray] = None
+            self._tp_rgb_mono = 0.0
+            self._tp_depth_m: Optional[np.ndarray] = None
+            self._tp_depth_mono = 0.0
+            self._last_bottle_det: Optional[BottleDetection3D] = None
+            self._last_det_mono = 0.0
+            self._T_flange_hf = make_tf(
+                cfg.flange_from_hand_flange_xyz_m,
+                quat_wxyz_to_rotmat(cfg.flange_from_hand_flange_wxyz),
+            )
+            self._p_nozzle_in_hf = np.asarray(cfg.bottle_nozzle_in_hand_flange_m, dtype=np.float64) + np.asarray(
+                getattr(cfg, "coating_nozzle_offset_hf_m", (0.0, 0.0, 0.0)), dtype=np.float64
+            )
+            self._prev_nozzle_base: Optional[np.ndarray] = None
+            self._rgb_w_hist: list[float] = []
+            self._last_hand_raw_cmd: Optional[np.ndarray] = None
+            self._last_hand_cmd_mono = 0.0
+            self._driver_fault: Optional[str] = None
+            self._start_mono = time.monotonic()
+
+            # Connect PaXini DexH15 SDK + built-in UVC palm camera
+            self.paxini = PaxiniDexH15Client(
+                cfg,
+                sdk_module=paxini_sdk_module,
+                init_motor_home=init_motor_home,
+                calibrate_tactile_on_connect=calibrate_tactile_on_connect,
+            )
+            self.paxini.connect()
+
+            # Start ROS 2 ONLY when third-person RealSense D455 or ROS bead-width topic is enabled
+            if self.enable_third_person_camera or self.camera_width_topic:
+                self._init_ros_camera_only()
+            if self.enable_third_person_camera and self.record_video is not None:
+                self._video_recorder = _LiveCameraVideoRecorder(self, self.record_video, fps=12.0, max_width=960)
+        except Exception:
+            self._lock_file.release()
+            raise
+
+    def _init_ros_camera_only(self) -> None:
+        """Subscribe only to RealSense D455 & optional bead-width topic (zero rh5dg2_interfaces dependency!)."""
+        import rclpy  # type: ignore
+        from rclpy.qos import QoSPresetProfiles  # type: ignore
+        from sensor_msgs.msg import CameraInfo, Image as RosImage  # type: ignore
+        from std_msgs.msg import Float32  # type: ignore
+
+        self._rclpy = rclpy
+        if not rclpy.ok():
+            rclpy.init(args=[])
+        self._node = rclpy.create_node("fr3_paxini_h15_sim2real_node")
+        if self.camera_width_topic:
+            self._node.create_subscription(Float32, self.camera_width_topic, self._on_cam_width, 1)
+        if self.enable_third_person_camera:
+            sensor_qos = QoSPresetProfiles.SENSOR_DATA.value
+            self._node.create_subscription(RosImage, self.cfg.real_cam_color_topic, self._on_tp_color, sensor_qos)
+            self._node.create_subscription(RosImage, self.cfg.real_cam_depth_topic, self._on_tp_depth, sensor_qos)
+            self._node.create_subscription(CameraInfo, self.cfg.real_cam_info_topic, self._on_tp_info, sensor_qos)
+        self._stop_ros = threading.Event()
+        self._ros_thread = threading.Thread(target=self._spin_ros, daemon=True)
+        self._ros_thread.start()
+
+    def get_hud_touch_summary(self) -> str:
+        snap = self.paxini.get_snapshot()
+        f_sum = float(np.sum(snap["fn_5"]))
+        n_act = int(np.sum(snap["fn_5"] >= 0.35))
+        return f"PX6AX={f_sum:.1f}N({n_act}/5) Palm=none"
+
+    def prepare_pregrasp_hand_pose(self, timeout_s: float = 2.5) -> None:
+        """Open PaXini DexH15 wide before arm motion in table_upright mode and verify via 15 real encoders."""
+        if self.start_mode != "table_upright":
+            return
+        if getattr(self.cfg, "task_type", "squeeze_500ml") in ("sponge_valve_50ml", "felt_chisel_120ml"):
+            from .primer_policies import RoleDecoupledPrimerPinchMapper
+
+            q_open_7 = RoleDecoupledPrimerPinchMapper(self.cfg.task_type, self.cfg.side).open_pose_rad(1.0)
+        else:
+            from .policies import RoleDecoupledPaxiniHandMapper
+
+            q_open_7 = RoleDecoupledPaxiniHandMapper(self.cfg.side).open_pose_rad(1.0)
+        raw_open, _ = self.hand_mapper.rad_to_raw(q_open_7, clamp=True)
+        self.paxini.send_canonical_raw7(raw_open)
+        self._last_hand_raw_cmd = raw_open.copy()
+        self._last_hand_cmd_mono = time.monotonic()
+        t0 = time.monotonic()
+        while (time.monotonic() - t0) < timeout_s:
+            snap = self.paxini.get_snapshot()
+            if snap["fault"] is not None:
+                raise HardwareSafetyError(snap["fault"])
+            if snap["motor_pos_7"] is not None:
+                err_raw = int(np.max(np.abs(snap["motor_pos_7"] - raw_open)))
+                if err_raw <= 450:
+                    print(f"[RealPaxiniH15] Pre-grasp wide-open posture verified (max_motor_err={err_raw}/10000).", flush=True)
+                    return
+            time.sleep(0.05)
+
+    def wait_until_ready(self, timeout_s: float = 6.0) -> None:
+        need_tp = self.enable_third_person_camera and self.start_mode == "table_upright"
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            snap = self.paxini.get_snapshot()
+            if snap["fault"] is not None:
+                raise HardwareSafetyError(snap["fault"])
+            hand_ok = snap["q_joints_15"] is not None and snap["state_mono"] > 0.0
+            with self._ros_lock:
+                tp_ok = (not need_tp) or (self._tp_rgb is not None and self._tp_depth_m is not None)
+            if hand_ok and tp_ok:
+                self.prepare_pregrasp_hand_pose()
+                return
+            time.sleep(0.05)
+        raise HardwareSafetyError(
+            f"Timed out waiting for PaXini DexH15 ({self.paxini.port}) + third-person D455 (need_tp={need_tp})"
+        )
+
+    def get_observation(self) -> RobotObservation:
+        now = time.monotonic()
+        state = self.robot.state
+        q_arm = np.asarray(state.q, dtype=np.float64)
+        dq_arm = np.asarray(state.dq, dtype=np.float64)
+        T_ee = from_franky_affine(state.O_T_EE)
+        T_flange = T_ee @ self._F_T_EE_inv
+        ee_pos = T_flange[:3, 3].copy()
+        ee_quat = rotmat_to_quat_wxyz(T_flange[:3, :3])
+        ee_wrench = float(self.cfg.fr3_wrench_sign) * np.asarray(state.O_F_ext_hat_K, dtype=np.float64).reshape(6)
+
+        with self._ros_lock:
+            cam_w = self._cam_width_mm if (self._cam_width_mm is not None and now - self._cam_mono < 0.6) else None
+            tp_rgb = self._tp_rgb if (self._tp_rgb is not None and now - self._tp_rgb_mono < 1.5) else None
+            tp_depth = self._tp_depth_m if (self._tp_depth_m is not None and now - self._tp_depth_mono < 1.5) else None
+
+        bottle_det = self._last_bottle_det
+        if self.enable_third_person_camera and tp_rgb is not None and tp_depth is not None and (now - self._last_det_mono) >= 0.095:
+            det = self.tp_detector.detect_bottle(tp_rgb, tp_depth)
+            self._last_bottle_det = det
+            self._last_det_mono = now
+            bottle_det = det
+            if det.valid and self.save_detect_overlay is not None and not self._overlay_saved:
+                from PIL import Image
+
+                self.save_detect_overlay.parent.mkdir(parents=True, exist_ok=True)
+                ov = render_detection_overlay(tp_rgb, det, self.tp_calib, self.cfg)
+                Image.fromarray(ov).save(self.save_detect_overlay)
+                self._overlay_saved = True
+
+        T_base_hf = T_flange @ self._T_flange_hf
+        nozzle_base = T_base_hf[:3, :3] @ self._p_nozzle_in_hf + T_base_hf[:3, 3]
+        if (
+            self.enable_third_person_camera
+            and tp_rgb is not None
+            and (nozzle_base[2] - self.cfg.plate_top_z_m) > 0.085
+            and len(self.tp_detector._plate_bg_frames) < 5
+        ):
+            self.tp_detector.capture_plate_background(tp_rgb, max_frames=5)
+
+        if cam_w is None and self.enable_third_person_camera and tp_rgb is not None and self._prev_nozzle_base is not None:
+            dxy = nozzle_base[:2] - self._prev_nozzle_base[:2]
+            if float(np.linalg.norm(dxy)) > 0.0005 and (nozzle_base[2] - self.cfg.plate_top_z_m) < 0.035:
+                w_est = self.tp_detector.estimate_bead_width_from_rgb(
+                    tp_rgb, nozzle_base[:2], dxy, trail_back_m=0.018, cross_half_m=0.024, center_tol_m=0.012
+                )
+                if w_est is not None:
+                    self._rgb_w_hist.append(float(w_est))
+                    if len(self._rgb_w_hist) > 3:
+                        self._rgb_w_hist.pop(0)
+                    cam_w = float(np.median(self._rgb_w_hist))
+        self._prev_nozzle_base = nozzle_base.copy()
+
+        snap = self.paxini.get_snapshot()
+        if snap["fault"] is not None:
+            raise HardwareSafetyError(snap["fault"])
+        st_age = now - float(snap["state_mono"])
+        if snap["q_joints_15"] is None or st_age > self.max_state_age_s:
+            raise HardwareSafetyError(f"PaXini DexH15 state stale/missing (age={st_age:.2f}s)")
+        palm_rgb = snap["palm_rgb"] if (snap["palm_rgb"] is not None and (now - float(snap["palm_rgb_mono"])) < 0.8) else None
+
+        return RobotObservation(
+            timestamp_s=now - self._start_mono,
+            q_arm=q_arm,
+            dq_arm=dq_arm,
+            ee_pos_m=ee_pos,
+            ee_quat_wxyz=ee_quat,
+            ee_wrench_ext_n_nm=ee_wrench,
+            q_hand_rad=snap["q_joints_15"],
+            touch_normal_n=snap["fn_5"],
+            touch_tangential_n=snap["ft_5"],
+            palm_normal_n=np.zeros(3, dtype=np.float64),  # Real DexH15 has NO palm tactile sensor!
+            camera_bead_width_mm=cam_w,
+            bottle_detection=bottle_det,
+            third_person_rgb=tp_rgb,
+            third_person_depth_m=tp_depth,
+            palm_rgb=palm_rgb,
+            touch_cop_uv=snap["cop_52"],
+            touch_active_taxels=snap["cov_5"],
+            touch_shear_xy_n=snap["shear_52"],
+            arm_valid=True,
+            hand_valid=True,
+            touch_valid=(now - float(snap["tactile_mono"])) <= max(self.max_state_age_s, 1.0),
+        )
+
+    def send_action(self, action: RobotAction) -> None:
+        # 1. Exact FR3 feedback-gap safety gate
+        q_meas = np.asarray(self.robot.state.q, dtype=np.float64)
+        q_tgt = np.asarray(action.q_arm_target, dtype=np.float64)
+        gap = float(np.max(np.abs(q_tgt - q_meas)))
+        if gap > self.cfg.fr3_max_feedback_gap_rad:
+            raise HardwareSafetyError(
+                f"FR3 safety trip: target joint gap {gap:.3f} rad > limit {self.cfg.fr3_max_feedback_gap_rad:.2f} rad"
+            )
+
+        # 2. Send FR3 motion via franky
+        if self.fr3_control_mode == "cartesian_impedance":
+            if self._tracker is not None or gap >= 0.012:
+                self._ensure_impedance_tracker()
+                assert self._tracker is not None
+                T_flange = action.target_flange_T if action.target_flange_T is not None else self.kin.fk_flange(q_tgt)
+                T_ee_tgt = T_flange @ self._F_T_EE
+                self._tracker.set_target(to_franky_affine(T_ee_tgt))
+                self._tracker.set_gains(posture_target=q_tgt)
+                if self._tracker.tick() is None:
+                    raise HardwareSafetyError("FR3 CartesianImpedanceTracker lost control during tick.")
+                self._issued_motion = True
+        elif self.fr3_control_mode == "cartesian":
+            if self._issued_motion:
+                self.robot.poll_motion()
+            T_flange = action.target_flange_T if action.target_flange_T is not None else self.kin.fk_flange(q_tgt)
+            T_ee_tgt = T_flange @ self._F_T_EE
+            motion = self.franky.CartesianMotion(self.franky.RobotPose(to_franky_affine(T_ee_tgt)))
+            self._issued_motion = True
+            self.robot.move(motion, asynchronous=True)
+        else:
+            if self._issued_motion:
+                self.robot.poll_motion()
+            if self._last_arm_q_goal is None or float(np.max(np.abs(q_tgt - self._last_arm_q_goal))) > 1e-4:
+                motion = self.franky.JointMotion(self.franky.JointState(q_tgt.tolist()))
+                self._issued_motion = True
+                self.robot.move(motion, asynchronous=True)
+                self._last_arm_q_goal = q_tgt.copy()
+
+        # 3. Quantize & send 7-motor GMH15-E command in [0, 10000]
+        raw7, _ = self.hand_mapper.rad_to_raw(action.q_hand_target_rad, skip_mask=action.hand_skip_mask, clamp=True)
+        # Preserve previous or measured motor target on any skipped channel (-1) so we never zero-open a held finger!
+        if np.any(raw7 < 0):
+            snap_cur = self.paxini.get_snapshot()
+            fallback7 = (
+                self._last_hand_raw_cmd
+                if self._last_hand_raw_cmd is not None
+                else (snap_cur["motor_pos_7"] if snap_cur["motor_pos_7"] is not None else np.zeros(7, dtype=np.int32))
+            )
+            raw7 = np.where(raw7 < 0, fallback7, raw7)
+        now_cmd = time.monotonic()
+        if (
+            self._last_hand_raw_cmd is None
+            or int(np.max(np.abs(raw7 - self._last_hand_raw_cmd))) >= 12
+            or (now_cmd - self._last_hand_cmd_mono) >= 0.25
+        ):
+            self.paxini.send_canonical_raw7(raw7)
+            self._last_hand_raw_cmd = raw7.copy()
+            self._last_hand_cmd_mono = now_cmd
+
+    def stop(self) -> None:
+        try:
+            super().stop()
+        finally:
+            if hasattr(self, "paxini") and self.paxini is not None:
+                # Keep motors enabled holding bottle on emergency/normal stop!
+                self.paxini.close(keep_grip=True)

@@ -1,0 +1,1345 @@
+{
+  "metadata": {
+    "model": "PaXini GMH15 (DexH15)",
+    "hardware_version": "E",
+    "firmware_version_tested": "GMH15_E_3.0.5",
+    "sdk_version": "DexHandSDK_3.9.0",
+    "motor_range": [
+      0,
+      10000
+    ],
+    "notes": "Left and right hands share identical IK motor-to-joint formulas for hardware_version=E."
+  },
+  "four_fingers_underactuated": {
+    "applies_to": [
+      "index (motor1)",
+      "middle (motor2)",
+      "ring (motor3)",
+      "pinky (motor4)"
+    ],
+    "mcp_range_deg": [
+      0.0,
+      80.0
+    ],
+    "mcp_range_rad": [
+      0.0,
+      1.396263
+    ],
+    "pip_range_deg": [
+      0.0,
+      80.0
+    ],
+    "pip_range_rad": [
+      0.0,
+      1.396263
+    ],
+    "dip_range_deg": [
+      0.0,
+      75.0
+    ],
+    "dip_range_rad": [
+      0.0,
+      1.308997
+    ],
+    "linear_tendon_rad_free_intercept": {
+      "terms": [
+        "q0^0*q1^0",
+        "q0^1*q1^0",
+        "q0^0*q1^1"
+      ],
+      "coeffs": [
+        -390.762981,
+        4906.664214,
+        2709.927375
+      ],
+      "r2": 0.995358,
+      "rmse_motor_units": 158.09,
+      "max_err_motor_units": 390.76
+    },
+    "linear_tendon_rad_zero_intercept": {
+      "terms": [
+        "q0^1*q1^0",
+        "q0^0*q1^1"
+      ],
+      "coeffs": [
+        4668.482622,
+        2471.745783
+      ],
+      "r2": 0.991135,
+      "rmse_motor_units": 218.48,
+      "max_err_motor_units": 489.72
+    },
+    "linear_tendon_deg_free_intercept": {
+      "terms": [
+        "q0^0*q1^0",
+        "q0^1*q1^0",
+        "q0^0*q1^1"
+      ],
+      "coeffs": [
+        -390.762981,
+        85.637446,
+        47.297155
+      ],
+      "r2": 0.995358,
+      "rmse_motor_units": 158.09,
+      "max_err_motor_units": 390.76
+    },
+    "quadratic_tendon_rad": {
+      "terms": [
+        "q0^0*q1^0",
+        "q0^1*q1^0",
+        "q0^0*q1^1",
+        "q0^2*q1^0",
+        "q0^1*q1^1",
+        "q0^0*q1^2"
+      ],
+      "coeffs": [
+        -399.531034,
+        5562.019944,
+        1830.398881,
+        -294.580206,
+        -349.567523,
+        804.699645
+      ],
+      "r2": 0.999188,
+      "rmse_motor_units": 66.13,
+      "max_err_motor_units": 399.53
+    },
+    "cubic_tendon_rad_free_intercept": {
+      "terms": [
+        "q0^0*q1^0",
+        "q0^1*q1^0",
+        "q0^0*q1^1",
+        "q0^2*q1^0",
+        "q0^1*q1^1",
+        "q0^0*q1^2",
+        "q0^3*q1^0",
+        "q0^2*q1^1",
+        "q0^1*q1^2",
+        "q0^0*q1^3"
+      ],
+      "coeffs": [
+        -35.384214,
+        4304.493031,
+        564.238722,
+        1028.205152,
+        1195.221192,
+        2238.789221,
+        -414.956835,
+        -649.879951,
+        -456.49347,
+        -532.562845
+      ],
+      "r2": 0.99991,
+      "rmse_motor_units": 22.04,
+      "max_err_motor_units": 78.5
+    },
+    "cubic_tendon_rad_zero_intercept": {
+      "terms": [
+        "q0^1*q1^0",
+        "q0^0*q1^1",
+        "q0^2*q1^0",
+        "q0^1*q1^1",
+        "q0^0*q1^2",
+        "q0^3*q1^0",
+        "q0^2*q1^1",
+        "q0^1*q1^2",
+        "q0^0*q1^3"
+      ],
+      "coeffs": [
+        4211.119265,
+        470.864956,
+        1112.285694,
+        1299.344313,
+        2322.869763,
+        -439.952128,
+        -683.54708,
+        -490.160599,
+        -557.558138
+      ],
+      "r2": 0.999906,
+      "rmse_motor_units": 22.52,
+      "max_err_motor_units": 88.29
+    },
+    "effective_moment_arm_ratio": {
+      "linear_free_r_mcp_over_r_pip": 1.8106,
+      "linear_zero_intercept_r_mcp_over_r_pip": 1.8887,
+      "mujoco_fixed_tendon_coef_normalized_stroke": [
+        0.466848,
+        0.247175
+      ],
+      "mujoco_fixed_tendon_coef_unit_mcp": [
+        1.0,
+        0.529454
+      ]
+    },
+    "pip_to_dip_coupling": {
+      "deg1_free": {
+        "polycoef_low_to_high_rad": [
+          -0.132271,
+          0.973572
+        ],
+        "mujoco_polycoef_5": [
+          -0.132271,
+          0.973572,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rmse_deg": 2.2496,
+        "max_err_deg": 6.065
+      },
+      "deg2_zero_intercept": {
+        "polycoef_low_to_high_rad": [
+          0.0,
+          0.508076,
+          0.311998
+        ],
+        "mujoco_polycoef_5": [
+          0.0,
+          0.508076,
+          0.311998,
+          0.0,
+          0.0
+        ],
+        "rmse_deg": 0.2209,
+        "max_err_deg": 0.8631
+      },
+      "deg4_zero_intercept": {
+        "polycoef_low_to_high_rad": [
+          0.0,
+          0.558195,
+          0.056916,
+          0.356104,
+          -0.147159
+        ],
+        "mujoco_polycoef_5": [
+          0.0,
+          0.558195,
+          0.056916,
+          0.356104,
+          -0.147159
+        ],
+        "rmse_deg": 0.0547,
+        "max_err_deg": 0.1569
+      },
+      "deg4_free": {
+        "polycoef_low_to_high_rad": [
+          -0.005294,
+          0.59997,
+          -0.042995,
+          0.449013,
+          -0.176673
+        ],
+        "mujoco_polycoef_5": [
+          -0.005294,
+          0.59997,
+          -0.042995,
+          0.449013,
+          -0.176673
+        ],
+        "rmse_deg": 0.0429,
+        "max_err_deg": 0.1217
+      }
+    }
+  },
+  "thumb_fully_actuated": {
+    "thumb_cmc": {
+      "motor_index_1based": 5,
+      "sdk_joint_index_11": 8,
+      "range_deg": [
+        0.0,
+        109.6
+      ],
+      "range_rad": [
+        0.0,
+        1.912881
+      ],
+      "linear_rad_to_motor_zero_intercept": {
+        "slope_motor_per_rad": 5230.5157,
+        "rmse_motor_units": 105.6,
+        "max_err_motor_units": 211.96
+      },
+      "cubic_rad_to_motor_zero_intercept": {
+        "terms": [
+          "q^1",
+          "q^2",
+          "q^3"
+        ],
+        "coeffs": [
+          4358.2182,
+          1349.363,
+          -484.0066
+        ],
+        "rmse_motor_units": 40.9,
+        "max_err_motor_units": 110.55
+      }
+    },
+    "thumb_mcp": {
+      "motor_index_1based": 6,
+      "sdk_joint_index_11": 9,
+      "range_deg": [
+        0.0,
+        87.0
+      ],
+      "range_rad": [
+        0.0,
+        1.518436
+      ],
+      "linear_rad_to_motor_zero_intercept": {
+        "slope_motor_per_rad": 6494.3283,
+        "rmse_motor_units": 163.81,
+        "max_err_motor_units": 246.82
+      },
+      "cubic_rad_to_motor_zero_intercept": {
+        "terms": [
+          "q^1",
+          "q^2",
+          "q^3"
+        ],
+        "coeffs": [
+          5245.3425,
+          1845.8979,
+          -618.1261
+        ],
+        "rmse_motor_units": 21.16,
+        "max_err_motor_units": 57.66
+      }
+    },
+    "thumb_ip": {
+      "motor_index_1based": 7,
+      "sdk_joint_index_11": 10,
+      "range_deg": [
+        0.0,
+        120.1
+      ],
+      "range_rad": [
+        0.0,
+        2.09614
+      ],
+      "linear_rad_to_motor_zero_intercept": {
+        "slope_motor_per_rad": 5155.1052,
+        "rmse_motor_units": 410.86,
+        "max_err_motor_units": 810.82
+      },
+      "cubic_rad_to_motor_zero_intercept": {
+        "terms": [
+          "q^1",
+          "q^2",
+          "q^3"
+        ],
+        "coeffs": [
+          6361.7837,
+          -673.1086,
+          -53.789
+        ],
+        "rmse_motor_units": 47.81,
+        "max_err_motor_units": 112.71
+      }
+    }
+  },
+  "urdf_revolute_joints": {
+    "right": [
+      {
+        "name": "right_thumb_joint_0",
+        "parent": "right_palm_link",
+        "child": "right_thumb_link_0",
+        "axis": [
+          0.0,
+          -1.0,
+          0.0
+        ],
+        "origin_xyz_m": [
+          0.030017,
+          0.054029,
+          -0.074618
+        ],
+        "origin_rpy_rad": [
+          -1.5708,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.9129
+        ],
+        "limit_deg": [
+          0.0,
+          109.6
+        ]
+      },
+      {
+        "name": "right_thumb_joint_1",
+        "parent": "right_thumb_link_0",
+        "child": "right_thumb_link_1",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.021356,
+          -0.0015,
+          0.002484
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          -0.11491,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.5184
+        ],
+        "limit_deg": [
+          0.0,
+          87.0
+        ]
+      },
+      {
+        "name": "right_thumb_joint_2",
+        "parent": "right_thumb_link_1",
+        "child": "right_thumb_link_2",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.06029,
+          0.0125,
+          -1.9e-05
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          -0.17453
+        ],
+        "limit_rad": [
+          0.0,
+          2.0944
+        ],
+        "limit_deg": [
+          0.0,
+          120.0
+        ]
+      },
+      {
+        "name": "right_index_joint_0",
+        "parent": "right_palm_link",
+        "child": "right_index_link_0",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.030199,
+          0.039929,
+          -0.15094
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          1.5533,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.3962
+        ],
+        "limit_deg": [
+          0.0,
+          80.0
+        ]
+      },
+      {
+        "name": "right_index_joint_1",
+        "parent": "right_index_link_0",
+        "child": "right_index_link_1",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.043929,
+          -0.00597,
+          -5e-05
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.4242
+        ],
+        "limit_deg": [
+          0.0,
+          81.6
+        ]
+      },
+      {
+        "name": "right_index_joint_2",
+        "parent": "right_index_link_1",
+        "child": "right_index_link_2",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.016724,
+          0.009133,
+          5e-05
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.3265
+        ],
+        "limit_deg": [
+          0.0,
+          76.0
+        ]
+      },
+      {
+        "name": "right_middle_joint_0",
+        "parent": "right_palm_link",
+        "child": "right_middle_link_0",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.010122,
+          0.039929,
+          -0.15543
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          1.5708,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.3962
+        ],
+        "limit_deg": [
+          0.0,
+          80.0
+        ]
+      },
+      {
+        "name": "right_middle_joint_1",
+        "parent": "right_middle_link_0",
+        "child": "right_middle_link_1",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.043929,
+          -0.00597,
+          0.0
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.4242
+        ],
+        "limit_deg": [
+          0.0,
+          81.6
+        ]
+      },
+      {
+        "name": "right_middle_joint_2",
+        "parent": "right_middle_link_1",
+        "child": "right_middle_link_2",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.016724,
+          0.009134,
+          0.0
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.3265
+        ],
+        "limit_deg": [
+          0.0,
+          76.0
+        ]
+      },
+      {
+        "name": "right_ring_joint_0",
+        "parent": "right_palm_link",
+        "child": "right_ring_link_0",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          -0.010455,
+          0.039929,
+          -0.15394
+        ],
+        "origin_rpy_rad": [
+          3.1416,
+          1.5533,
+          3.1416
+        ],
+        "limit_rad": [
+          0.0,
+          1.3962
+        ],
+        "limit_deg": [
+          0.0,
+          80.0
+        ]
+      },
+      {
+        "name": "right_ring_joint_1",
+        "parent": "right_ring_link_0",
+        "child": "right_ring_link_1",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.043929,
+          -0.00597,
+          -5e-05
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.4242
+        ],
+        "limit_deg": [
+          0.0,
+          81.6
+        ]
+      },
+      {
+        "name": "right_ring_joint_2",
+        "parent": "right_ring_link_1",
+        "child": "right_ring_link_2",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.016724,
+          0.009134,
+          5e-05
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.3265
+        ],
+        "limit_deg": [
+          0.0,
+          76.0
+        ]
+      },
+      {
+        "name": "right_pinky_joint_0",
+        "parent": "right_palm_link",
+        "child": "right_pinky_link_0",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          -0.030246,
+          0.039929,
+          -0.147957
+        ],
+        "origin_rpy_rad": [
+          3.141593,
+          1.53102,
+          3.141593
+        ],
+        "limit_rad": [
+          0.0,
+          1.3962
+        ],
+        "limit_deg": [
+          0.0,
+          80.0
+        ]
+      },
+      {
+        "name": "right_pinky_joint_1",
+        "parent": "right_pinky_link_0",
+        "child": "right_pinky_link_1",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.043929,
+          -0.00597,
+          -5e-05
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.4242
+        ],
+        "limit_deg": [
+          0.0,
+          81.6
+        ]
+      },
+      {
+        "name": "right_pinky_joint_2",
+        "parent": "right_pinky_link_1",
+        "child": "right_pinky_link_2",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.016724,
+          0.009134,
+          5e-05
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.3265
+        ],
+        "limit_deg": [
+          0.0,
+          76.0
+        ]
+      }
+    ],
+    "left": [
+      {
+        "name": "left_thumb_joint_0",
+        "parent": "left_palm_link",
+        "child": "left_thumb_link_0",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.03002,
+          -0.054029,
+          -0.074618
+        ],
+        "origin_rpy_rad": [
+          3.1416,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.9129
+        ],
+        "limit_deg": [
+          0.0,
+          109.6
+        ]
+      },
+      {
+        "name": "left_thumb_joint_1",
+        "parent": "left_thumb_link_0",
+        "child": "left_thumb_link_1",
+        "axis": [
+          0.0,
+          -1.0,
+          0.0
+        ],
+        "origin_xyz_m": [
+          0.021358,
+          0.002465,
+          -0.0015
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.11491
+        ],
+        "limit_rad": [
+          0.0,
+          1.5184
+        ],
+        "limit_deg": [
+          0.0,
+          87.0
+        ]
+      },
+      {
+        "name": "left_thumb_joint_2",
+        "parent": "left_thumb_link_1",
+        "child": "left_thumb_link_2",
+        "axis": [
+          0.0,
+          -0.999999999975835,
+          0.0
+        ],
+        "origin_xyz_m": [
+          0.06029,
+          0.0,
+          0.0125
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.174529,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          2.0944
+        ],
+        "limit_deg": [
+          0.0,
+          120.0
+        ]
+      },
+      {
+        "name": "left_index_joint_0",
+        "parent": "left_palm_link",
+        "child": "left_index_link_0",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.030202,
+          -0.039929,
+          -0.15094
+        ],
+        "origin_rpy_rad": [
+          3.1416,
+          1.5533,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.3962
+        ],
+        "limit_deg": [
+          0.0,
+          80.0
+        ]
+      },
+      {
+        "name": "left_index_joint_1",
+        "parent": "left_index_link_0",
+        "child": "left_index_link_1",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.043929,
+          -0.00597,
+          -0.0001
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.4242
+        ],
+        "limit_deg": [
+          0.0,
+          81.6
+        ]
+      },
+      {
+        "name": "left_index_joint_2",
+        "parent": "left_index_link_1",
+        "child": "left_index_link_2",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.016724,
+          0.009134,
+          0.0001
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.3265
+        ],
+        "limit_deg": [
+          0.0,
+          76.0
+        ]
+      },
+      {
+        "name": "left_middle_joint_0",
+        "parent": "left_palm_link",
+        "child": "left_middle_link_0",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.010125,
+          -0.039929,
+          -0.15543
+        ],
+        "origin_rpy_rad": [
+          1.5708,
+          1.5708,
+          -1.5708
+        ],
+        "limit_rad": [
+          0.0,
+          1.3962
+        ],
+        "limit_deg": [
+          0.0,
+          80.0
+        ]
+      },
+      {
+        "name": "left_middle_joint_1",
+        "parent": "left_middle_link_0",
+        "child": "left_middle_link_1",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.043929,
+          -0.00597,
+          -5e-05
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.4242
+        ],
+        "limit_deg": [
+          0.0,
+          81.6
+        ]
+      },
+      {
+        "name": "left_middle_joint_2",
+        "parent": "left_middle_link_1",
+        "child": "left_middle_link_2",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.016724,
+          0.009134,
+          5e-05
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.3265
+        ],
+        "limit_deg": [
+          0.0,
+          76.0
+        ]
+      },
+      {
+        "name": "left_ring_joint_0",
+        "parent": "left_palm_link",
+        "child": "left_ring_link_0",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          -0.010452,
+          -0.039929,
+          -0.15394
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          1.5533,
+          -3.1416
+        ],
+        "limit_rad": [
+          0.0,
+          1.3962
+        ],
+        "limit_deg": [
+          0.0,
+          80.0
+        ]
+      },
+      {
+        "name": "left_ring_joint_1",
+        "parent": "left_ring_link_0",
+        "child": "left_ring_link_1",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.043929,
+          -0.00597,
+          -5e-05
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.4242
+        ],
+        "limit_deg": [
+          0.0,
+          81.6
+        ]
+      },
+      {
+        "name": "left_ring_joint_2",
+        "parent": "left_ring_link_1",
+        "child": "left_ring_link_2",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.016724,
+          0.009133,
+          5e-05
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.3265
+        ],
+        "limit_deg": [
+          0.0,
+          76.0
+        ]
+      },
+      {
+        "name": "left_pinky_joint_0",
+        "parent": "left_palm_link",
+        "child": "left_pinky_link_0",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          -0.030243,
+          -0.039929,
+          -0.14796
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          1.531,
+          -3.1416
+        ],
+        "limit_rad": [
+          0.0,
+          1.3962
+        ],
+        "limit_deg": [
+          0.0,
+          80.0
+        ]
+      },
+      {
+        "name": "left_pinky_joint_1",
+        "parent": "left_pinky_link_0",
+        "child": "left_pinky_link_1",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.043929,
+          -0.00597,
+          -5e-05
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.4242
+        ],
+        "limit_deg": [
+          0.0,
+          81.6
+        ]
+      },
+      {
+        "name": "left_pinky_joint_2",
+        "parent": "left_pinky_link_1",
+        "child": "left_pinky_link_2",
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin_xyz_m": [
+          0.016724,
+          0.009133,
+          5e-05
+        ],
+        "origin_rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "limit_rad": [
+          0.0,
+          1.3265
+        ],
+        "limit_deg": [
+          0.0,
+          76.0
+        ]
+      }
+    ]
+  },
+  "dynamics_calibrated": {
+    "status": "stage1_free_and_stage2_run2_completed_index",
+    "calibration_sources": [
+      "calib_free_index.json (Stage 1: free sweep, MCP 0->79.4 deg then PIP 5->59.5 deg)",
+      "calib_blocked_index.json (Stage 2 authoritative run: MCP blocked 0.0 deg, PIP 0->79.34 deg / DIP 73.48 deg, then MCP 0.6->29.5 deg)"
+    ],
+    "underactuated_regime": "sequential_bending_with_preloaded_pip_spring",
+    "cross_validation_check": {
+      "motor_space_I_spring_mean_std": {
+        "stage1_free_mcp79": [
+          53.7,
+          9.1
+        ],
+        "stage2_blocked_mcp0": [
+          49.0,
+          7.1
+        ]
+      },
+      "motor_space_I_fric_mean_std": {
+        "stage1_free_mcp79": [
+          71.7,
+          8.6
+        ],
+        "stage2_blocked_mcp0": [
+          67.1,
+          5.6
+        ]
+      },
+      "blocked_wrap_kinematics_verification": {
+        "sdk_predicted_motor_at_mcp0_pip80": 3609,
+        "measured_motor_at_mcp0_pip79p34": 3575.8
+      }
+    },
+    "joint_space_relative_params_combined": {
+      "n_pip_bidirectional_points": 18,
+      "units": "cur * r_norm (1 unit = alpha N*m)",
+      "k_mcp": 0.0,
+      "k_pip_per_rad": 9.206,
+      "tau_pre_pip": 6.788,
+      "tau_fric_mcp": 23.271,
+      "tau_fric_pip": 18.35,
+      "pip_spring_fit_r2": 0.6722,
+      "pip_effective_mujoco_springref_rad": -0.737,
+      "pip_effective_mujoco_springref_deg": -42.2
+    },
+    "stage2_only_pip_reference": {
+      "n_points": 11,
+      "k_pip_per_rad": 6.796,
+      "tau_pre_pip": 8.905,
+      "pip_effective_mujoco_springref_rad": -1.31,
+      "tau_fric_pip": 20.15
+    },
+    "dimensionless_ratios_normalized_to_k_pip": {
+      "k_mcp_over_k_pip": 0.0,
+      "tau_pre_pip_over_k_pip_rad": 0.737,
+      "tau_fric_mcp_over_k_pip": 2.528,
+      "tau_fric_pip_over_k_pip": 1.993,
+      "pip_to_mcp_breakaway_motor_current_ratio": 2.91
+    },
+    "recommended_sim_starter_values_SI": {
+      "note": "Scaled with k_pip = 0.025 N*m/rad (alpha ~ 0.00272 N*m/unit). Scale k_pip, mcp_frictionloss, pip_frictionloss uniformly while keeping pip_springref_rad = -0.737 fixed.",
+      "k_mcp_Nm_per_rad": 0.0,
+      "k_pip_Nm_per_rad": 0.025,
+      "pip_springref_rad": -0.737,
+      "tau_pre_pip_Nm": 0.0184,
+      "mcp_frictionloss_Nm": 0.063,
+      "pip_frictionloss_Nm": 0.05
+    }
+  },
+  "hardware_and_motor_characteristics": {
+    "actuators": "7 coreless motors (backdrivable when unpowered)",
+    "dof": {
+      "total": 15,
+      "active": 7,
+      "passive": 8
+    },
+    "mechanical_specs": {
+      "max_fingertip_force_N": ">20",
+      "max_hand_grip_force_N": ">70",
+      "open_close_time_s": "<1.5",
+      "repeatability_mm": 0.4,
+      "rated_payload_kg": 5.0,
+      "min_pickup_diameter_mm": 2.0,
+      "max_grasp_diameter_mm": 100.0,
+      "mass_g": 860,
+      "dimensions_mm": [
+        194.6,
+        82.4,
+        53.0
+      ],
+      "voltage_V": [
+        24,
+        48
+      ],
+      "static_power_W": 7,
+      "peak_power_W": 45
+    },
+    "control_characteristics": {
+      "true_action_space_dim": 7,
+      "observation_joint_dim": [
+        11,
+        15
+      ],
+      "motor_position_range": [
+        0,
+        10000
+      ],
+      "motor_velocity_limit_range": [
+        0,
+        1000
+      ],
+      "motor_current_limit_range": [
+        0,
+        1000
+      ],
+      "control_modes": [
+        "POSITION_CONTROL_MODE",
+        "VELOCITY_CONTROL_MODE",
+        "CURRENT_CONTROL_MODE"
+      ],
+      "mode_switch_requirement": "Must disableMotor before calling setMotorControlMode; call initMotorPosition once after power-on.",
+      "magnetic_encoders": {
+        "count": 8,
+        "resolution_deg_per_count": 0.005493,
+        "four_finger_mcp_indices": {
+          "index": 1,
+          "middle": 3,
+          "ring": 5,
+          "pinky": 7
+        }
+      },
+      "measured_tracking_and_hysteresis": {
+        "steady_state_motor_offset_at_speed200_cur350": -23,
+        "mean_hysteresis_mcp_deg": 0.41,
+        "mean_hysteresis_pip_deg": 0.6,
+        "stall_current_foldback_observed": "At current limit 350, sustained stall folds back smoothly to ~210 holding current."
+      },
+      "opening_closing_behavior": {
+        "unobstructed_closing": "MCP bends 0->79.4 deg first (cur ~39, k_mcp ~ 0), then PIP+DIP bend after MCP hits stop (cur ~115, 2.9x higher).",
+        "blocked_mcp_closing": "Blocking MCP at any angle diverts remaining motor stroke into adaptive PIP+DIP inward wrapping (at MCP=0 deg, m~3576 yields PIP=79.3 deg, DIP=73.5 deg).",
+        "unobstructed_opening": "PIP spring assists uncurling first (cur ~ -18), then motor pulls MCP back to zero (cur ~ -54)."
+      }
+    },
+    "measured_usb_tactile_readout_hz": {
+      "port": "/dev/ttyACM0",
+      "getFingerResultantForce_5pt": 2537.1,
+      "getPressPositionForce_30pt": 1197.9,
+      "getFingerDistributedForce_327pt": 256.9,
+      "getTemperature_5pt": 2763.5,
+      "getAllTactileData": 217.6,
+      "getFingerTactileData_1finger_warning": "222.1 Hz (internally reads full hand; looping 5 fingers drops to 40.8 Hz)"
+    },
+    "sdk_v3_9_0_known_gotchas": [
+      "Always pass hardware_version=\"E\" to DexH15Kinematic (empty string falls back to HW C with ~15% stroke error).",
+      "ctrl.getJointPositionsAngle(addr, True) fails in v3.9.0 with Invalid real angle count; use forwardKinematicParse(..., True) instead.",
+      "DexH15Camera.showImage() blocks for key press; use getFrame() + cv2.imshow for live video."
+    ]
+  }
+}

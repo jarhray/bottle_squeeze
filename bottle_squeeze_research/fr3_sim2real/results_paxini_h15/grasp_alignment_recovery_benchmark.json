@@ -1,0 +1,380 @@
+{
+  "n_scenarios": 10,
+  "baseline_success": 3,
+  "ours_success": 9,
+  "elapsed_s": 209.8,
+  "scenarios": [
+    {
+      "id": "M01",
+      "label": "+28mm Lat",
+      "desc": "+28mm lateral bias (thumb side)",
+      "baseline": {
+        "success": false,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 1.602,
+        "pass_rate_pct": 48.0,
+        "min_clear_mm": 37.96,
+        "grasp_z_err_mm": 0.7,
+        "max_tilt_deg": 9.69,
+        "lat_trim_mm": 0.0,
+        "z_trim_mm": 0.0,
+        "adjust_count": 0,
+        "audit_actions": []
+      },
+      "ours": {
+        "success": true,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 1.641,
+        "pass_rate_pct": 44.2,
+        "min_clear_mm": 13.87,
+        "grasp_z_err_mm": 1.0,
+        "max_tilt_deg": 2.77,
+        "lat_trim_mm": 27.0,
+        "z_trim_mm": -0.3,
+        "adjust_count": 0,
+        "audit_actions": [
+          "PROCEED"
+        ]
+      }
+    },
+    {
+      "id": "M02",
+      "label": "-26mm Lat",
+      "desc": "-26mm lateral bias (4-finger side)",
+      "baseline": {
+        "success": false,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 3.782,
+        "pass_rate_pct": 43.3,
+        "min_clear_mm": 27.29,
+        "grasp_z_err_mm": 0.8,
+        "max_tilt_deg": 7.62,
+        "lat_trim_mm": 0.0,
+        "z_trim_mm": 0.0,
+        "adjust_count": 0,
+        "audit_actions": []
+      },
+      "ours": {
+        "success": true,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 0.935,
+        "pass_rate_pct": 74.2,
+        "min_clear_mm": 12.66,
+        "grasp_z_err_mm": 1.9,
+        "max_tilt_deg": 2.2,
+        "lat_trim_mm": -26.8,
+        "z_trim_mm": -1.1,
+        "adjust_count": 0,
+        "audit_actions": [
+          "PROCEED"
+        ]
+      }
+    },
+    {
+      "id": "M03",
+      "label": "+20mm High Z",
+      "desc": "+20mm Z bias (neck slip risk)",
+      "baseline": {
+        "success": false,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 1.048,
+        "pass_rate_pct": 80.5,
+        "min_clear_mm": 42.44,
+        "grasp_z_err_mm": 19.2,
+        "max_tilt_deg": 1.89,
+        "lat_trim_mm": 0.0,
+        "z_trim_mm": 0.0,
+        "adjust_count": 0,
+        "audit_actions": []
+      },
+      "ours": {
+        "success": true,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 0.581,
+        "pass_rate_pct": 89.8,
+        "min_clear_mm": 14.56,
+        "grasp_z_err_mm": 1.6,
+        "max_tilt_deg": 2.0,
+        "lat_trim_mm": 0.0,
+        "z_trim_mm": -20.8,
+        "adjust_count": 0,
+        "audit_actions": [
+          "PROCEED"
+        ]
+      }
+    },
+    {
+      "id": "M04",
+      "label": "-18mm Low Z",
+      "desc": "Bottle +18mm tray (hand 18mm low)",
+      "baseline": {
+        "success": false,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 2.624,
+        "pass_rate_pct": 30.5,
+        "min_clear_mm": 0.99,
+        "grasp_z_err_mm": 18.7,
+        "max_tilt_deg": 2.45,
+        "lat_trim_mm": 0.0,
+        "z_trim_mm": 0.0,
+        "adjust_count": 0,
+        "audit_actions": []
+      },
+      "ours": {
+        "success": false,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 2.465,
+        "pass_rate_pct": 45.6,
+        "min_clear_mm": 5.32,
+        "grasp_z_err_mm": 7.4,
+        "max_tilt_deg": 2.26,
+        "lat_trim_mm": -1.6,
+        "z_trim_mm": 11.4,
+        "adjust_count": 0,
+        "audit_actions": [
+          "PROCEED"
+        ]
+      }
+    },
+    {
+      "id": "M05",
+      "label": "-24mm Shallow",
+      "desc": "24mm shallow depth bias",
+      "baseline": {
+        "success": true,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 1.553,
+        "pass_rate_pct": 47.4,
+        "min_clear_mm": 16.29,
+        "grasp_z_err_mm": 0.7,
+        "max_tilt_deg": 2.08,
+        "lat_trim_mm": 0.0,
+        "z_trim_mm": 0.0,
+        "adjust_count": 0,
+        "audit_actions": []
+      },
+      "ours": {
+        "success": true,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 1.006,
+        "pass_rate_pct": 74.1,
+        "min_clear_mm": 17.86,
+        "grasp_z_err_mm": 1.1,
+        "max_tilt_deg": 2.22,
+        "lat_trim_mm": 3.7,
+        "z_trim_mm": 1.9,
+        "adjust_count": 0,
+        "audit_actions": [
+          "PROCEED"
+        ]
+      }
+    },
+    {
+      "id": "M06",
+      "label": "+24Lat/+16Z",
+      "desc": "+24mm lat + +16mm Z combined",
+      "baseline": {
+        "success": false,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 6.5,
+        "pass_rate_pct": 0.0,
+        "min_clear_mm": 55.02,
+        "grasp_z_err_mm": 15.3,
+        "max_tilt_deg": 21.28,
+        "lat_trim_mm": 0.0,
+        "z_trim_mm": 0.0,
+        "adjust_count": 0,
+        "audit_actions": []
+      },
+      "ours": {
+        "success": true,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 1.49,
+        "pass_rate_pct": 53.2,
+        "min_clear_mm": 19.5,
+        "grasp_z_err_mm": 3.0,
+        "max_tilt_deg": 1.86,
+        "lat_trim_mm": 22.8,
+        "z_trim_mm": -12.3,
+        "adjust_count": 0,
+        "audit_actions": [
+          "PROCEED"
+        ]
+      }
+    },
+    {
+      "id": "M07",
+      "label": "-22Lat/-14Z+Dead",
+      "desc": "-22mm lat +14mm tray + dead ring",
+      "baseline": {
+        "success": true,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 0.878,
+        "pass_rate_pct": 80.6,
+        "min_clear_mm": 17.05,
+        "grasp_z_err_mm": 14.7,
+        "max_tilt_deg": 0.67,
+        "lat_trim_mm": 0.0,
+        "z_trim_mm": 0.0,
+        "adjust_count": 0,
+        "audit_actions": []
+      },
+      "ours": {
+        "success": true,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 1.571,
+        "pass_rate_pct": 39.6,
+        "min_clear_mm": 11.56,
+        "grasp_z_err_mm": 2.0,
+        "max_tilt_deg": 2.54,
+        "lat_trim_mm": -23.0,
+        "z_trim_mm": 12.7,
+        "adjust_count": 0,
+        "audit_actions": [
+          "PROCEED"
+        ]
+      }
+    },
+    {
+      "id": "M08",
+      "label": "\u00d858 +22mm Lat",
+      "desc": "Thin \u00d858mm bottle + 22mm lat",
+      "baseline": {
+        "success": false,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 0.676,
+        "pass_rate_pct": 92.1,
+        "min_clear_mm": 34.89,
+        "grasp_z_err_mm": 0.8,
+        "max_tilt_deg": 7.54,
+        "lat_trim_mm": 0.0,
+        "z_trim_mm": 0.0,
+        "adjust_count": 0,
+        "audit_actions": []
+      },
+      "ours": {
+        "success": true,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 0.801,
+        "pass_rate_pct": 83.6,
+        "min_clear_mm": 17.52,
+        "grasp_z_err_mm": 0.0,
+        "max_tilt_deg": 0.94,
+        "lat_trim_mm": 20.3,
+        "z_trim_mm": 0.8,
+        "adjust_count": 0,
+        "audit_actions": [
+          "PROCEED"
+        ]
+      }
+    },
+    {
+      "id": "M09",
+      "label": "\u00d872 +18mm Z",
+      "desc": "Wide \u00d872mm bottle + 18mm Z",
+      "baseline": {
+        "success": false,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 1.203,
+        "pass_rate_pct": 67.6,
+        "min_clear_mm": 33.77,
+        "grasp_z_err_mm": 17.2,
+        "max_tilt_deg": 5.66,
+        "lat_trim_mm": 0.0,
+        "z_trim_mm": 0.0,
+        "adjust_count": 0,
+        "audit_actions": []
+      },
+      "ours": {
+        "success": true,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 0.967,
+        "pass_rate_pct": 80.2,
+        "min_clear_mm": 7.21,
+        "grasp_z_err_mm": 9.1,
+        "max_tilt_deg": 1.2,
+        "lat_trim_mm": -11.1,
+        "z_trim_mm": -26.3,
+        "adjust_count": 2,
+        "audit_actions": [
+          "IN_CAGE_NUDGE",
+          "RETREAT_REAPPROACH",
+          "PROCEED"
+        ]
+      }
+    },
+    {
+      "id": "M10",
+      "label": "2 Dead Tips",
+      "desc": "Nominal + 2 dead pads (no deadlock)",
+      "baseline": {
+        "success": true,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 1.442,
+        "pass_rate_pct": 49.6,
+        "min_clear_mm": 13.84,
+        "grasp_z_err_mm": 0.7,
+        "max_tilt_deg": 2.49,
+        "lat_trim_mm": 0.0,
+        "z_trim_mm": 0.0,
+        "adjust_count": 0,
+        "audit_actions": []
+      },
+      "ours": {
+        "success": true,
+        "done": true,
+        "grasp_verified": true,
+        "reached_coat": true,
+        "mae_mm": 1.642,
+        "pass_rate_pct": 43.0,
+        "min_clear_mm": 10.95,
+        "grasp_z_err_mm": 2.8,
+        "max_tilt_deg": 2.55,
+        "lat_trim_mm": 0.0,
+        "z_trim_mm": -2.1,
+        "adjust_count": 0,
+        "audit_actions": [
+          "PROCEED"
+        ]
+      }
+    }
+  ]
+}

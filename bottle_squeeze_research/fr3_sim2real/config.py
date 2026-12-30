@@ -42,8 +42,49 @@ DEFAULT_RH5DG2_MESH_DIR = _first_existing_path(
     REPO_ROOT / "rh5dg2/RH5DG2_URDF/src/meshes",
     REPO_ROOT.parent / "ws_rh5dg2/src/rh5dg2_description/meshes",
 )
+DEFAULT_PAXINI_H15_URDF = _first_existing_path(
+    BUNDLED_ROBOTS_DIR / "paxini_h15/urdf/DexH15_right_urdf.urdf",
+    REPO_ROOT.parent / "paxiniHand/H15_right_urdF/DexH15_right_urdf/urdf/DexH15_right_urdf.urdf",
+)
+DEFAULT_PAXINI_H15_MESH_DIR = _first_existing_path(
+    BUNDLED_ROBOTS_DIR / "paxini_h15/meshes",
+    REPO_ROOT.parent / "paxiniHand/H15_right_urdF/DexH15_right_urdf/meshes",
+)
+DEFAULT_PAXINI_FR3_ADAPTER_STL = _first_existing_path(
+    BUNDLED_ROBOTS_DIR / "paxini_h15/meshes/paxini_h15_fr3_flange_3dprint_ppacf.stl",
+    REPO_ROOT.parent / "paxiniHand/fr3_flange_adapter/paxini_h15_fr3_flange_3dprint_ppacf.stl",
+)
+DEFAULT_PAXINI_PARAMS_JSON = _first_existing_path(
+    BUNDLED_ROBOTS_DIR / "paxini_h15/params/gmh15_e_kinematics_params.json",
+    REPO_ROOT.parent / "paxiniHand/sim_params/gmh15_e_kinematics_params.json",
+)
 DEFAULT_FR3_DUAL_CONFIG = REPO_ROOT / "retarget/ws_imu_hand_retarget/config/fr3_dual.json"
 DEFAULT_WORKCELL_CONFIG = PACKAGE_DIR / "workcell_config.json"
+DEFAULT_PAXINI_WORKCELL_CONFIG = PACKAGE_DIR / "workcell_config_paxini_h15.json"
+DEFAULT_PAXINI_SPONGE50ML_CONFIG = PACKAGE_DIR / "workcell_config_paxini_sponge50ml.json"
+DEFAULT_PAXINI_FELT120ML_CONFIG = PACKAGE_DIR / "workcell_config_paxini_felt120ml.json"
+
+# PaXini GMH15-E / DexH15 (7 active motors, 15 revolute joints observed via 7 motors + 8 magnetic encoders)
+PAXINI_H15_JOINT_SUFFIXES: Tuple[str, ...] = (
+    "pinky_joint_0", "pinky_joint_1", "pinky_joint_2",
+    "ring_joint_0", "ring_joint_1", "ring_joint_2",
+    "middle_joint_0", "middle_joint_1", "middle_joint_2",
+    "index_joint_0", "index_joint_1", "index_joint_2",
+    "thumb_joint_0", "thumb_joint_1", "thumb_joint_2",
+)
+PAXINI_H15_ACTUATOR_NAMES: Tuple[str, ...] = (
+    "act_pinky_tendon",
+    "act_ring_tendon",
+    "act_middle_tendon",
+    "act_index_tendon",
+    "act_thumb_cmc",
+    "act_thumb_mcp",
+    "act_thumb_ip",
+)
+PAXINI_GMH15_TENDON_COEF_MCP: float = 0.466848
+PAXINI_GMH15_TENDON_COEF_PIP: float = 0.247175
+PAXINI_GMH15_THUMB_MAX_RAD: Tuple[float, float, float] = (1.9129, 1.5184, 2.0944)
+PAXINI_GMH15_RAW_MAX: int = 10000
 
 # Canonical 13 active RH5DG2 joints in exact ROS driver wire order (ws_rh5dg2/registers.hpp)
 RH5DG2_WIRE_JOINT_SUFFIXES: Tuple[str, ...] = (
@@ -93,12 +134,31 @@ FR3_JOINT_NAMES: Tuple[str, ...] = tuple(f"fr3_joint{i}" for i in range(1, 8))
 class WorkcellConfig:
     """Shared workcell, hardware mount, bottle physics, and safety config for Sim & Real."""
 
-    # Robot side & model paths
+    # Robot side, hand type ("rh5dg2" | "paxini_h15"), & model paths
     side: str = "right"
+    hand_type: str = "rh5dg2"
+    # Multi-scene coating task profile:
+    #   - "squeeze_500ml"     : Scene 1 — Ø66×225 mm 500 mL soft squeeze bottle (non-contact flow control)
+    #   - "sponge_valve_50ml" : Scene 2 — Ø34×110 mm 50 mL blue-sponge spring press-valve applicator bottle
+    #   - "felt_chisel_120ml" : Scene 3 — Ø38×160 mm 120 mL XM-DT15 PP bottle with 15 mm flat wool-felt chisel tip
+    task_type: str = "squeeze_500ml"
+    tool_diameter_m: float = 0.066
+    tool_length_m: float = 0.225
+    tool_mass_kg: float = 0.300
+    tip_width_m: float = 0.0065
+    target_contact_force_n: float = 0.0      # Direct-contact target tip force (Scene 2: 3.0 N, Scene 3: 2.0 N)
+    valve_open_force_n: float = 0.0          # Scene 2 internal press-valve spring opening threshold (1.6 N)
+    crush_force_limit_n: float = 0.0         # Direct-contact tip crush/overflow upper limit (6.5 N / 5.0 N)
+    wiping_pitch_deg: float = 0.0            # Optional wiping tilt angle relative to vertical (deg)
+    grasp_style: str = "power_wrap"          # "power_wrap" | "cylindrical_pinch" | "pen_tripod_pinch"
     fr3_urdf: str = str(DEFAULT_FR3_URDF)
     fr3_mesh_root: str = str(DEFAULT_FR3_MESH_ROOT)
     rh5dg2_urdf: str = str(DEFAULT_RH5DG2_URDF)
     rh5dg2_mesh_dir: str = str(DEFAULT_RH5DG2_MESH_DIR)
+    paxini_h15_urdf: str = str(DEFAULT_PAXINI_H15_URDF)
+    paxini_h15_mesh_dir: str = str(DEFAULT_PAXINI_H15_MESH_DIR)
+    paxini_fr3_adapter_stl: str = str(DEFAULT_PAXINI_FR3_ADAPTER_STL)
+    paxini_kinematics_params_json: str = str(DEFAULT_PAXINI_PARAMS_JSON)
 
     # Exact physical mounting of right_hand_flange on fr3_link8 (10 mm adapter plate along +Z, +135 deg around +Z).
     flange_from_hand_flange_xyz_m: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.01])
@@ -230,6 +290,35 @@ class WorkcellConfig:
     hand_init_speed_raw: int = 1000
     hand_init_force_raw: int = 800
 
+    # PaXini GMH15-E / DexH15 real-hardware SDK & in-palm camera / closed-loop grasp adjustment settings
+    paxini_connection_mode: str = "usb"          # "usb" (/dev/ttyACM0) or "modbus" (/dev/ttyUSB0 @ 4 Mbps)
+    paxini_port: str = "/dev/ttyACM0"
+    paxini_baud_rate: int = 4000000
+    paxini_slave_address: int = 0                # 0 = auto-discover from openUsbDevice / connectModbusAuto
+    paxini_hardware_version: str = "E"           # MUST be "E" for GMH15-E (avoids ~15% rev-C mismatch!)
+    paxini_camera_port: str = "/dev/video0"      # Built-in DexH15 UVC palm camera ("" to disable)
+    paxini_camera_width: int = 640
+    paxini_camera_height: int = 480
+    paxini_camera_fps: float = 30.0
+    paxini_max_velocity: int = 450               # Safe smooth motor velocity cap in [0, 1000]
+    paxini_max_current: int = 550                # Safe compliant motor current cap in [0, 1000]
+    # Real PaXini tactile mode strictly aligned with MuJoCo `*_tactile_link_0` simulation:
+    #   "resultant_plus_press" (default, ~820 Hz USB): Mode 1 getFingerResultantForce() + Mode 3 getPressPositionForce()
+    #   "all_distributed"      (~218 Hz USB):          Mode 1+2 getAllTactileData() (5 resultant + 327 taxels)
+    #   "resultant_only"       (~2537 Hz USB):         Mode 1 getFingerResultantForce() only (CoP = 0)
+    paxini_tactile_mode: str = "resultant_plus_press"
+    # Physical coordinate normalization for Mode 3 `PressForcePoint.(x, y)` -> canonical [-1, 1] CoP (u, v)
+    # aligned with URDF `*_tactile_link_0` (+X_tac lateral, +Y_tac proximal->distal). Verify on live hand with
+    # `python3 -m bottle_squeeze_research.fr3_sim2real.calibrate_paxini_tactile --write`.
+    paxini_press_coord_scale_mm: float = 1.0
+    paxini_press_four_finger_center_xy_mm: List[float] = field(default_factory=lambda: [0.0, 0.0])
+    paxini_press_four_finger_half_xy_mm: List[float] = field(default_factory=lambda: [7.65, 11.07])
+    paxini_press_thumb_center_xy_mm: List[float] = field(default_factory=lambda: [0.0, 0.0])
+    paxini_press_thumb_half_xy_mm: List[float] = field(default_factory=lambda: [13.21, 20.14])
+    paxini_press_axis_signs_uv: List[float] = field(default_factory=lambda: [1.0, 1.0])
+    enable_palm_ibvs: bool = False               # Enabled in workcell_config_paxini_h15.json (DexH15 palm camera)
+    enable_contact_audit_regrasp: bool = False   # Enabled in workcell_config_paxini_h15.json (CoP + tactile audit)
+
     # Checkpoint path for trained sim-to-real tactile-proprioceptive estimator / residual policy
     policy_checkpoint: str = str(PACKAGE_DIR / "checkpoints/sim2real_tactile_policy.pt")
 
@@ -238,6 +327,10 @@ class WorkcellConfig:
         "fr3_mesh_root",
         "rh5dg2_urdf",
         "rh5dg2_mesh_dir",
+        "paxini_h15_urdf",
+        "paxini_h15_mesh_dir",
+        "paxini_fr3_adapter_stl",
+        "paxini_kinematics_params_json",
         "policy_checkpoint",
     )
 
@@ -275,7 +368,8 @@ class WorkcellConfig:
             cand = Path(val)
             if not cand.is_absolute():
                 resolved = (PACKAGE_DIR / cand).resolve()
-                filtered[key] = str(resolved) if resolved.exists() else getattr(defaults, key)
+                # Keep relative policy_checkpoint path even before training creates the file!
+                filtered[key] = str(resolved) if (resolved.exists() or key == "policy_checkpoint") else getattr(defaults, key)
             elif not cand.exists():
                 filtered[key] = getattr(defaults, key)
         return cls(**filtered)

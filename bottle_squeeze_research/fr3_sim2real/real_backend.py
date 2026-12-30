@@ -31,6 +31,11 @@ from typing import Any, Optional
 
 import numpy as np
 
+from .car_glass_workpiece import (
+    CarGlassPerimeterTrajectory,
+    build_workcell_trajectory,
+    get_workcell_path_origin_xy,
+)
 from .config import WorkcellConfig
 from .fr3_kinematics_mj import (
     FR3Kinematics,
@@ -225,22 +230,29 @@ class _LiveCameraVideoRecorder:
         if all(c is not None for c in z_corners):
             draw.polygon(z_corners, outline=(40, 200, 245))
 
-        # 2. Draw L-corner coating reference path on plate_top_z_m (yellow, with green start marker)
-        ox, oy = float(cfg.path_origin_xy_m[0]), float(cfg.path_origin_xy_m[1])
+        # 2. Draw coating reference path on plate_top_z_m (yellow, with green start marker)
         zp = float(cfg.plate_top_z_m)
-        L1, R, L2 = float(cfg.l_leg1_m), float(cfg.l_radius_m), float(cfg.l_leg2_m)
-        yaw_p = math.radians(float(getattr(cfg, "path_yaw_deg", 0.0)))
-        cp, sp = math.cos(yaw_p), math.sin(yaw_p)
-        R2_p = np.array([[cp, -sp], [sp, cp]], dtype=np.float64)
-        local_pts = [(0.0, 0.0), (L1, 0.0)]
-        for k in range(1, 9):
-            th = (k / 9.0) * (0.5 * math.pi)
-            local_pts.append((L1 + R * math.sin(th), R * (1.0 - math.cos(th))))
-        local_pts.extend([(L1 + R, R), (L1 + R, R + L2)])
-        l_pts = []
-        for lx, ly in local_pts:
-            v = R2_p @ np.array([lx, ly], dtype=np.float64)
-            l_pts.append(proj_pt([ox + float(v[0]), oy + float(v[1]), zp]))
+        traj_hud = build_workcell_trajectory(cfg)
+        if isinstance(traj_hud, CarGlassPerimeterTrajectory):
+            w_pts = traj_hud.sample_world_points(n_pts=48)
+            l_pts = [proj_pt([float(pt[0]), float(pt[1]), zp]) for pt in w_pts]
+            if l_pts:
+                l_pts.append(l_pts[0])
+        else:
+            ox, oy = float(cfg.path_origin_xy_m[0]), float(cfg.path_origin_xy_m[1])
+            L1, R, L2 = float(cfg.l_leg1_m), float(cfg.l_radius_m), float(cfg.l_leg2_m)
+            yaw_p = math.radians(float(getattr(cfg, "path_yaw_deg", 0.0)))
+            cp, sp = math.cos(yaw_p), math.sin(yaw_p)
+            R2_p = np.array([[cp, -sp], [sp, cp]], dtype=np.float64)
+            local_pts = [(0.0, 0.0), (L1, 0.0)]
+            for k in range(1, 9):
+                th = (k / 9.0) * (0.5 * math.pi)
+                local_pts.append((L1 + R * math.sin(th), R * (1.0 - math.cos(th))))
+            local_pts.extend([(L1 + R, R), (L1 + R, R + L2)])
+            l_pts = []
+            for lx, ly in local_pts:
+                v = R2_p @ np.array([lx, ly], dtype=np.float64)
+                l_pts.append(proj_pt([ox + float(v[0]), oy + float(v[1]), zp]))
         for a, b in zip(l_pts[:-1], l_pts[1:]):
             if a is not None and b is not None:
                 draw.line([a, b], fill=(255, 220, 40), width=2)
@@ -835,10 +847,11 @@ class RealFR3RH5DG2Backend(RobotBackend):
             # In table_upright mode, keep tare pose HIGH (+0.30 m above table) so FR3 wrist/links stay >= 0.31 m
             # and NEVER sweep down into a standing 22.5 cm bottle before pickup!
             z_tare = max(z_weigh, float(self.cfg.pickup_table_z_m) + 0.30) if self.start_mode == "table_upright" else z_weigh
+            orig_xy_tare = get_workcell_path_origin_xy(self.cfg)
             nozzle_w = np.array(
                 [
-                    self.cfg.path_origin_xy_m[0],
-                    self.cfg.path_origin_xy_m[1],
+                    float(orig_xy_tare[0]),
+                    float(orig_xy_tare[1]),
                     z_tare,
                 ],
                 dtype=np.float64,
@@ -884,8 +897,9 @@ class RealFR3RH5DG2Backend(RobotBackend):
             q_target = np.asarray(self.cfg.fr3_scan_rad, dtype=np.float64)
             label = "third-person scan pose"
         else:
+            orig_xy_st = get_workcell_path_origin_xy(self.cfg)
             nozzle0 = np.array(
-                [self.cfg.path_origin_xy_m[0], self.cfg.path_origin_xy_m[1], self.cfg.plate_top_z_m + self.cfg.nozzle_clearance_m],
+                [float(orig_xy_st[0]), float(orig_xy_st[1]), self.cfg.plate_top_z_m + self.cfg.nozzle_clearance_m],
                 dtype=np.float64,
             )
             T_flange0 = flange_target_for_bottle_nozzle(nozzle0, self.cfg)

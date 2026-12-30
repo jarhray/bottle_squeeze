@@ -102,16 +102,24 @@
   "real_cam_depth_scale": 0.001,
   "plate_top_z_m": 0.08,
   "path_origin_xy_m": [
-    0.505,
-    0.045
+    0.42991,
+    0.02688
   ],
-  "path_yaw_deg": -70.0,
+  "path_yaw_deg": 18.0,
+  "workpiece_shape": "car_glass",
+  "path_type": "car_glass_perimeter",
+  "glass_center_xy_m": [
+    0.522,
+    0.024
+  ],
+  "glass_yaw_deg": 18.0,
+  "glass_scale": 1.0,
   "nozzle_clearance_m": 0.0,
   "l_leg1_m": 0.064,
   "l_radius_m": 0.02,
   "l_leg2_m": 0.064,
-  "v_straight_m_s": 0.036,
-  "v_corner_m_s": 0.02,
+  "v_straight_m_s": 0.042,
+  "v_corner_m_s": 0.016,
   "target_bead_width_mm": 15.0,
   "hand_approach_yaw_rad": 0.85,
   "bottle_nozzle_in_hand_flange_m": [
@@ -120,9 +128,9 @@
     0.104
   ],
   "coating_nozzle_offset_hf_m": [
+    -0.0069,
     0.0,
-    0.0,
-    0.0
+    -0.0085
   ],
   "bottle_total_volume_ml": 120.0,
   "bottle_empty_mass_kg": 0.028,

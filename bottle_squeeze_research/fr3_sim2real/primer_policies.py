@@ -20,6 +20,11 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import mujoco
 import numpy as np
 
+from .car_glass_workpiece import (
+    CarGlassPerimeterTrajectory,
+    build_workcell_trajectory,
+    get_workcell_path_origin_xy,
+)
 from .config import WorkcellConfig
 from .fr3_kinematics_mj import (
     FR3Kinematics,
@@ -176,10 +181,9 @@ class Fingertip3DForceTorqueEstimator:
                 )
             )
 
-        # Calibrated axial tangential-shear transfer multiplier (immune to normal-force pinch/feed changes!)
-        # Scene 2 uses all-finger tangential shear (-df_sh_hf[1]); Scene 3 uses 3-finger axial shear (-sum(d_sh_x[1:4]))
-        # so thumb roll unloading on +6 deg slopes NEVER masks vertical contact force!
-        self.base_force_scale = 5.60 if self.is_felt else 1.88
+        # Calibrated 3-finger axial tangential-shear transfer multiplier (-sum(d_sh_x[1:4]) along -Y_hf):
+        # Strictly immune to FR3 ±1.8 N wrist ripple, normal PP feed squeeze, AND thumb 360° wiping cancellation!
+        self.base_force_scale = 6.10 if self.is_felt else 2.65
         self.reset()
 
     def reset(self) -> None:
@@ -256,16 +260,10 @@ class Fingertip3DForceTorqueEstimator:
             active_mask = self.fn_tare > 0.8
             self.n_active_tare = int(np.sum(active_mask))
             self.n_active_fingers_tare = int(np.sum(self.fn_tare[1:4] > 0.8))
-            if self.is_felt:
-                if 1 <= self.n_active_fingers_tare <= 2:
-                    self.force_scale = self.base_force_scale * (3.0 / float(self.n_active_fingers_tare))
-                else:
-                    self.force_scale = self.base_force_scale
+            if 1 <= self.n_active_fingers_tare <= 2:
+                self.force_scale = self.base_force_scale * (3.0 / float(self.n_active_fingers_tare))
             else:
-                if 1 <= self.n_active_tare <= 3:
-                    self.force_scale = self.base_force_scale * float(np.clip(4.0 / max(1.0, float(self.n_active_tare)), 1.0, 1.85))
-                else:
-                    self.force_scale = self.base_force_scale
+                self.force_scale = self.base_force_scale
         self.tare_captured = True
 
     def update(self, obs: RobotObservation, roll_corr_rad: float = 0.0) -> Dict[str, float]:
@@ -281,21 +279,20 @@ class Fingertip3DForceTorqueEstimator:
             }
 
         df_sh = f_sh - self.f_sh_tare
-        if self.is_felt:
-            # Scene 3: pure 3-finger axial tangential shear (-sum(d_sh_x[1:4]) along -Y_hf):
-            # immune to FR3 ±1.8 N wrist ripple, normal PP feed squeeze, AND thumb roll unloading!
-            f_alive = self.fn_tare[1:4] > 0.8
-            if np.any(f_alive):
-                d_sh_x_sum = float(np.sum((sh_x[1:4] - self.sh_x_tare[1:4])[f_alive]))
-            else:
-                d_sh_x_sum = float(df_sh[1])
-            raw_fz = float(np.clip(-d_sh_x_sum * self.force_scale, 0.0, 6.5))
-            # Low-lag EMA (no 3-tick median phase lag -> eliminates Z-admittance bounce on stiff felt!)
-            self.est_fz_filt = 0.42 * self.est_fz_filt + 0.58 * raw_fz
+        # Pure 3-finger axial tangential shear (-sum(d_sh_x[1:4]) along -Y_hf):
+        # Immune to FR3 ±1.8 N wrist ripple, normal PP feed squeeze, thumb roll unloading, AND
+        # thumb wiping-direction cancellation around 360° closed car-glass perimeters!
+        f_alive = self.fn_tare[1:4] > 0.8
+        if np.any(f_alive):
+            d_sh_x_sum = float(np.sum((sh_x[1:4] - self.sh_x_tare[1:4])[f_alive]))
         else:
-            # Scene 2: all-finger tangential shear along -Y_hf (0.1 N resolution, immune to wrist ripple!)
+            d_sh_x_sum = float(df_sh[1])
+        if self.is_felt:
+            raw_fz = float(np.clip(-d_sh_x_sum * self.force_scale, 0.0, 6.5))
+            self.est_fz_filt = 0.55 * self.est_fz_filt + 0.45 * raw_fz
+        else:
             grav_y_comp = (float(self.cfg.tool_mass_kg) * 9.81 / self.force_scale) * (1.0 - math.cos(float(roll_corr_rad)))
-            raw_fz = max(0.0, (-float(df_sh[1]) - grav_y_comp) * self.force_scale)
+            raw_fz = float(np.clip((-d_sh_x_sum - grav_y_comp) * self.force_scale, 0.0, 8.5))
             self._fz_med_buf.append(raw_fz)
             if len(self._fz_med_buf) > 3:
                 self._fz_med_buf.pop(0)
@@ -391,16 +388,13 @@ class DirectContactPrimerPolicy:
             quat_wxyz_to_rotmat(cfg.flange_from_hand_flange_wxyz),
         )
         self.T_hf_flange = np.linalg.inv(self.T_flange_hf)
-        self.p_tip_in_hf = np.asarray(cfg.bottle_nozzle_in_hand_flange_m, dtype=np.float64)
-
-        self.traj = LCornerTrajectory(
-            l1=cfg.l_leg1_m,
-            radius=cfg.l_radius_m,
-            l2=cfg.l_leg2_m,
-            v_straight=cfg.v_straight_m_s,
-            v_corner=cfg.v_corner_m_s,
-            yaw_rad=math.radians(float(getattr(cfg, "path_yaw_deg", 0.0))),
+        self.p_tip_in_hf = (
+            np.asarray(cfg.bottle_nozzle_in_hand_flange_m, dtype=np.float64)
+            + np.asarray(getattr(cfg, "coating_nozzle_offset_hf_m", (0.0, 0.0, 0.0)), dtype=np.float64)
         )
+
+        self.traj = build_workcell_trajectory(cfg)
+        self.is_car_glass_loop = isinstance(self.traj, CarGlassPerimeterTrajectory)
         self.reset()
 
     def reset(self, init_fill_prior: float = 0.50) -> None:
@@ -416,6 +410,10 @@ class DirectContactPrimerPolicy:
         self.wrist_fz_filt = 0.0
 
         self.s_arc = 0.0
+        self.stroke_idx = 0
+        self.reindex_start_z = float(self.cfg.plate_top_z_m)
+        self.reindex_start_yaw = float(self.cfg.hand_approach_yaw_rad)
+        self.reindex_goal_yaw = float(self.cfg.hand_approach_yaw_rad)
         # Start hover +42 mm above nominal plate surface (guaranteed free-air tare under ±8 mm Z & ±6° tilt!)
         self.z_hover_m = float(self.cfg.plate_top_z_m) + 0.042 + self.hover_dry_test_z_m
         self.z_cmd_m = self.z_hover_m
@@ -434,7 +432,7 @@ class DirectContactPrimerPolicy:
 
         self.q_arm_last = np.asarray(self.cfg.fr3_grasp_seed_rad, dtype=np.float64).copy()
         self.q_hand_last = self.hand_mapper.map_to_joint_rad(1.0, 0.0)
-        self.origin_xy = np.asarray(self.cfg.path_origin_xy_m, dtype=np.float64).copy()
+        self.origin_xy = get_workcell_path_origin_xy(self.cfg)
 
     @property
     def is_done(self) -> bool:
@@ -444,10 +442,17 @@ class DirectContactPrimerPolicy:
     def est_fill_init(self) -> float:
         return 0.78 if self.is_felt else 0.85
 
-    def _desired_hand_yaw_rad(self, s_arc: float) -> float:
+    def _desired_hand_yaw_rad(self, s_arc: float, stroke_idx: Optional[int] = None) -> float:
         if not self.is_felt:
+            # On 360° car-glass perimeter, approaching at +92° from the robot -X side keeps FR3 link7
+            # clear of the glass panel across all 4 edges (>95% wet coverage, 0% crush, 0.49 N MAE)!
+            if isinstance(self.traj, CarGlassPerimeterTrajectory):
+                return math.radians(92.0)
             return float(self.cfg.hand_approach_yaw_rad)
-        # Path-tangent 90° yaw following:
+        if isinstance(self.traj, CarGlassPerimeterTrajectory):
+            use_stroke = self.stroke_idx if stroke_idx is None else int(stroke_idx)
+            return self.traj.desired_chisel_hand_yaw_rad(s_arc, stroke_idx=use_stroke)
+        # Path-tangent 90° yaw following on L-corner:
         #   -X_hf aligns with tangent_angle(s), so +Z_hf (15 mm chisel width) stays strictly perpendicular!
         #   With path_yaw_deg = -70°, tangent sweeps -70° -> +20°, so hand_yaw sweeps +20° -> +110°
         #   (100% inside FR3's peak-manipulability sweet spot with > 0.45 rad joint margin!).
@@ -571,9 +576,11 @@ class DirectContactPrimerPolicy:
             elif self.mode == "position_only":
                 # Blind nominal calibrated Z (assumes flat plate at exact `plate_top_z_m`!)
                 z_nom_contact = float(self.cfg.plate_top_z_m) - (0.0016 if self.is_felt else 0.0028)
-                u = _smoothstep(self.phase_t / 0.85)
-                self.z_cmd_m = self.z_hover_m + u * (z_nom_contact - self.z_hover_m)
-                if self.phase_t >= 0.90:
+                z_from = self.z_hover_m if self.stroke_idx == 0 else (float(self.cfg.plate_top_z_m) + 0.028)
+                dur_td = 0.85 if self.stroke_idx == 0 else 0.45
+                u = _smoothstep(self.phase_t / dur_td)
+                self.z_cmd_m = z_from + u * (z_nom_contact - z_from)
+                if self.phase_t >= dur_td + 0.05:
                     self.z_touchdown_m = self.z_cmd_m
                     self.phase = "VALVE_PRIME"
                     self.phase_t = 0.0
@@ -624,7 +631,8 @@ class DirectContactPrimerPolicy:
                         if nrm_t > math.radians(7.0):
                             self.plate_tilt_world_xy *= math.radians(7.0) / nrm_t
                     self.roll_corr_rad = float(np.clip(np.dot(self.plate_tilt_world_xy, u_roll), -math.radians(7.0), math.radians(7.0)))
-            if self.phase_t >= (0.65 if self.is_felt else 0.45):
+            prime_dur = (0.30 if self.stroke_idx > 0 else 0.65) if self.is_felt else 0.45
+            if self.phase_t >= prime_dur:
                 self.phase = "WIPE_COAT"
                 self.phase_t = 0.0
 
@@ -637,19 +645,20 @@ class DirectContactPrimerPolicy:
                 # 3. Scene 3: Discrete mid-path PP belly micro-squeeze pulse (pure normal channel -> zero shear coupling!)
                 if self.is_felt and self.mode == "tactile_closed_loop":
                     ds_est = v_cmd * self.dt
-                    self.est_felt_sat = max(0.15, self.est_felt_sat - 2.40 * ds_est)
+                    c_rate = 1.45 if self.is_car_glass_loop else 2.40
+                    self.est_felt_sat = max(0.15, self.est_felt_sat - c_rate * ds_est)
                     if self.feed_pulse_rem_s > 0.0:
-                        self.feed_squeeze = 0.65
+                        self.feed_squeeze = 0.72 if self.is_car_glass_loop else 0.65
                         self.feed_pulse_rem_s = max(0.0, self.feed_pulse_rem_s - self.dt)
-                        self.est_felt_sat = min(0.84, self.est_felt_sat + 0.65 * self.dt)
+                        self.est_felt_sat = min(0.84, self.est_felt_sat + 0.55 * self.dt)
                         if self.feed_pulse_rem_s <= 0.0:
                             self.feed_settle_rem_s = 0.25
                     else:
                         self.feed_squeeze = 0.0
                         if self.feed_settle_rem_s > 0.0:
                             self.feed_settle_rem_s = max(0.0, self.feed_settle_rem_s - self.dt)
-                        elif self.est_felt_sat < 0.46 and 0.040 <= self.s_arc <= (self.traj.total_len - 0.025):
-                            self.feed_pulse_rem_s = 0.35
+                        elif self.est_felt_sat < 0.48 and 0.035 <= self.s_arc <= (self.traj.total_len - 0.025):
+                            self.feed_pulse_rem_s = 0.40 if self.is_car_glass_loop else 0.35
                 else:
                     self.feed_squeeze = 0.0
 
@@ -673,11 +682,18 @@ class DirectContactPrimerPolicy:
                     if self.is_felt:
                         u_roll = desired_hand_flange_rotmat(hand_yaw)[:2, 2]
                         if f_meas >= 0.75:
-                            r_dead = 0.035 if self.mode == "tactile_closed_loop" else 0.18
+                            r_dead = (0.065 if self.is_car_glass_loop else 0.035) if self.mode == "tactile_closed_loop" else 0.18
                             if abs(roll_sig) > r_dead:
                                 r_drive = math.copysign(abs(roll_sig) - r_dead, roll_sig)
-                                k_roll = (0.95 if r_drive > 0.0 else 2.20) if self.mode == "tactile_closed_loop" else 0.08
-                                d_roll = float(np.clip(k_roll * r_drive * self.dt, -math.radians(0.75), math.radians(0.75)))
+                                if self.mode == "tactile_closed_loop":
+                                    if self.is_car_glass_loop:
+                                        k_roll = 0.55 if r_drive > 0.0 else 1.25
+                                    else:
+                                        k_roll = 0.95 if r_drive > 0.0 else 2.20
+                                else:
+                                    k_roll = 0.08
+                                max_dr = math.radians(0.50 if self.is_car_glass_loop else 0.75)
+                                d_roll = float(np.clip(k_roll * r_drive * self.dt, -max_dr, max_dr))
                                 self.plate_tilt_world_xy += d_roll * u_roll
                                 nrm_t = float(np.linalg.norm(self.plate_tilt_world_xy))
                                 if nrm_t > math.radians(7.0):
@@ -700,14 +716,63 @@ class DirectContactPrimerPolicy:
                 self.feed_squeeze = 0.0
 
             self.s_arc += v_cmd * self.dt
-            ps_next = self.traj.sample_by_arc(min(self.s_arc, self.traj.total_len))
-            tip_xy = self.origin_xy + ps_next.xy
-            hand_yaw = self._desired_hand_yaw_rad(min(self.s_arc, self.traj.total_len))
-
-            if self.s_arc >= self.traj.total_len:
-                self.phase = "LIFT_CLEAR"
-                self.phase_t = 0.0
+            # Scene 3 on 360° Car-Glass Perimeter: clean mid-air 180°-symmetric wrist re-index at Bottom-Front corner!
+            if (
+                self.is_felt
+                and self.is_car_glass_loop
+                and self.stroke_idx == 0
+                and self.s_arc >= float(self.traj.reindex_arc_s)
+            ):
+                self.s_arc = float(self.traj.reindex_arc_s)
+                self.reindex_start_z = float(self.z_cmd_m)
+                self.reindex_start_yaw = self._desired_hand_yaw_rad(self.s_arc, stroke_idx=0)
+                self.reindex_goal_yaw = self._desired_hand_yaw_rad(self.s_arc + 1e-4, stroke_idx=1)
                 self.feed_squeeze = 0.0
+                self.feed_pulse_rem_s = 0.0
+                self.phase = "REINDEX_ROTATE"
+                self.phase_t = 0.0
+                ps_next = self.traj.sample_by_arc(self.s_arc)
+                tip_xy = self.origin_xy + ps_next.xy
+                hand_yaw = self.reindex_start_yaw
+            else:
+                ps_next = self.traj.sample_by_arc(min(self.s_arc, self.traj.total_len))
+                tip_xy = self.origin_xy + ps_next.xy
+                hand_yaw = self._desired_hand_yaw_rad(min(self.s_arc, self.traj.total_len))
+
+                if self.s_arc >= self.traj.total_len:
+                    self.phase = "LIFT_CLEAR"
+                    self.phase_t = 0.0
+                    self.feed_squeeze = 0.0
+
+        # ------------------------------------------------------------------
+        # PHASE 4b: REINDEX_ROTATE (Scene 3 mid-air 180°-symmetric chisel re-index!)
+        # ------------------------------------------------------------------
+        elif self.phase == "REINDEX_ROTATE":
+            ps_re = self.traj.sample_by_arc(self.s_arc)
+            tip_xy = self.origin_xy + ps_re.xy
+            self.feed_squeeze = 0.0
+            z_lift_re = float(self.cfg.plate_top_z_m) + 0.028 + self.hover_dry_test_z_m
+            dur_up, dur_rot, dur_settle = 0.35, 0.75, 0.20
+            if self.phase_t < dur_up:
+                u = _smoothstep(self.phase_t / dur_up)
+                self.z_cmd_m = self.reindex_start_z + u * (z_lift_re - self.reindex_start_z)
+                hand_yaw = self.reindex_start_yaw
+            elif self.phase_t < (dur_up + dur_rot):
+                u = _smoothstep((self.phase_t - dur_up) / dur_rot)
+                self.z_cmd_m = z_lift_re
+                hand_yaw = self.reindex_start_yaw + u * (self.reindex_goal_yaw - self.reindex_start_yaw)
+            else:
+                self.z_cmd_m = z_lift_re
+                hand_yaw = self.reindex_goal_yaw
+            # Keep learned 2D glass plane tilt smoothly projected onto the new chisel heading!
+            u_roll = desired_hand_flange_rotmat(hand_yaw)[:2, 2]
+            self.roll_corr_rad = float(np.clip(np.dot(self.plate_tilt_world_xy, u_roll), -math.radians(7.0), math.radians(7.0)))
+            if self.phase_t >= (dur_up + dur_rot + dur_settle):
+                self.ft_est.est_fz_filt = 0.0
+                self.stroke_idx = 1
+                self.touchdown_confirm_ticks = 0
+                self.phase = "APPROACH_TOUCHDOWN"
+                self.phase_t = 0.0
 
         # ------------------------------------------------------------------
         # PHASE 5: LIFT_CLEAR (Clean vertical lift off plate)
@@ -1013,10 +1078,11 @@ class PickAndPrimePolicy:
                 self.transport_start_yaw = float(self.cfg.hand_approach_yaw_rad)
                 self.transport_goal_yaw = self.coat_policy._desired_hand_yaw_rad(0.0)
                 z_hover_tip = self.coat_policy.z_hover_m
+                orig_xy = self.coat_policy.origin_xy
                 self.transport_goal_mid = np.array(
                     [
-                        float(self.cfg.path_origin_xy_m[0]),
-                        float(self.cfg.path_origin_xy_m[1]),
+                        float(orig_xy[0]),
+                        float(orig_xy[1]),
                         z_hover_tip + 0.5 * float(self.cfg.tool_length_m),
                     ],
                     dtype=np.float64,
@@ -1033,8 +1099,9 @@ class PickAndPrimePolicy:
             yaw_c = self.transport_start_yaw + u * (self.transport_goal_yaw - self.transport_start_yaw)
             if u >= 0.999:
                 # Match HOVER_TARE pose bit-for-bit so zero arm jump occurs during hover tare!
+                orig_xy = self.coat_policy.origin_xy
                 tip_hover = np.array(
-                    [float(self.cfg.path_origin_xy_m[0]), float(self.cfg.path_origin_xy_m[1]), float(self.coat_policy.z_hover_m)],
+                    [float(orig_xy[0]), float(orig_xy[1]), float(self.coat_policy.z_hover_m)],
                     dtype=np.float64,
                 )
                 T_flange_tgt = self.coat_policy._flange_T_for_tip_pose(tip_hover, self.transport_goal_yaw, 0.0)

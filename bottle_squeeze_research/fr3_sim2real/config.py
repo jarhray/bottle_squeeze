@@ -220,6 +220,15 @@ class WorkcellConfig:
     #   0 deg   -> Leg 1 along +X, Leg 2 along +Y (default MuJoCo side camera)
     #   180 deg -> Leg 1 along -X (away from front camera), Leg 2 along -Y (unoccluded front-camera view!)
     path_yaw_deg: float = 0.0
+    # Workpiece shape & perimeter trajectory selection:
+    #   - "flat_plate" / "l_corner"           : classic flat test plate + L-corner path
+    #   - "car_glass"  / "car_glass_perimeter": compact flat automotive glass (~188×122×6 mm) with
+    #                                           20 mm matte-black ceramic frit border & 360° perimeter path!
+    workpiece_shape: str = "flat_plate"
+    path_type: str = "l_corner"
+    glass_center_xy_m: List[float] = field(default_factory=lambda: [0.522, 0.024])
+    glass_yaw_deg: float = 18.0
+    glass_scale: float = 1.0
     # Nozzle hover clearance above plate top during coating (m)
     # 11 mm nominal ensures even heavy 80% full bottles (~470 g) maintain >=4 mm safe clearance!
     nozzle_clearance_m: float = 0.011

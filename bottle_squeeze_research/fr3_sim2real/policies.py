@@ -23,6 +23,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from .car_glass_workpiece import (
+    build_workcell_trajectory,
+    get_workcell_path_origin_xy,
+)
 from .config import WorkcellConfig
 from .fr3_kinematics_mj import (
     FR3Kinematics,
@@ -503,14 +507,7 @@ class Sim2RealBottlePolicy:
         self.variable_width_profile = bool(variable_width_profile)
         self.dt = 1.0 / float(cfg.policy_hz)
 
-        self.traj = LCornerTrajectory(
-            l1=cfg.l_leg1_m,
-            radius=cfg.l_radius_m,
-            l2=cfg.l_leg2_m,
-            v_straight=cfg.v_straight_m_s,
-            v_corner=cfg.v_corner_m_s,
-            yaw_rad=math.radians(float(getattr(cfg, "path_yaw_deg", 0.0))),
-        )
+        self.traj = build_workcell_trajectory(cfg)
 
         self.net: Optional[TactileProprioFlowNet] = None
         self.net_in_channels = FEATURE_DIM
@@ -653,11 +650,12 @@ class Sim2RealBottlePolicy:
         self.sqz_hist: deque[float] = deque([0.0] * self._cam_hist_len, maxlen=self._cam_hist_len)
         self.q_act_hist: deque[float] = deque([0.65] * self._cam_hist_len, maxlen=self._cam_hist_len)
 
-        # Anchor start nozzle position from config (on real robot, calibrated in workcell_config.json!)
+        # Anchor start nozzle position from config / car-glass perimeter trajectory
+        orig_xy = get_workcell_path_origin_xy(self.cfg)
         self.origin_xyz = np.array(
             [
-                float(self.cfg.path_origin_xy_m[0]),
-                float(self.cfg.path_origin_xy_m[1]),
+                float(orig_xy[0]),
+                float(orig_xy[1]),
                 float(self.cfg.plate_top_z_m + self.cfg.nozzle_clearance_m + self.hover_dry_test_z_m),
             ],
             dtype=np.float64,
@@ -2441,8 +2439,8 @@ class PickAndCoatBottlePolicy:
                     ps_end = self.coat_policy.traj.sample_by_arc(self.coat_policy.traj.total_len)
                     self.return_start_mid = self._inv_mid_for_coating_nozzle(
                         [
-                            self.cfg.path_origin_xy_m[0] + ps_end.xy[0],
-                            self.cfg.path_origin_xy_m[1] + ps_end.xy[1],
+                            float(self.coat_policy.origin_xyz[0]) + ps_end.xy[0],
+                            float(self.coat_policy.origin_xyz[1]) + ps_end.xy[1],
                             self.cfg.plate_top_z_m + self.cfg.nozzle_clearance_m + 0.028,
                         ]
                     )
@@ -3230,8 +3228,8 @@ class PickAndCoatBottlePolicy:
                         self.transport_start_mid = mid_cur.copy()
                         self.transport_goal_mid = self._inv_mid_for_coating_nozzle(
                             [
-                                self.cfg.path_origin_xy_m[0],
-                                self.cfg.path_origin_xy_m[1],
+                                float(self.coat_policy.origin_xyz[0]),
+                                float(self.coat_policy.origin_xyz[1]),
                                 self.cfg.plate_top_z_m + self.cfg.nozzle_clearance_m + self.cfg.weigh_lift_z_m,
                             ]
                         )
@@ -3258,8 +3256,8 @@ class PickAndCoatBottlePolicy:
                     self.transport_start_mid = np.array([self.grasp_xy_locked[0], self.grasp_xy_locked[1], z_lift_tgt])
                     self.transport_goal_mid = self._inv_mid_for_coating_nozzle(
                         [
-                            self.cfg.path_origin_xy_m[0],
-                            self.cfg.path_origin_xy_m[1],
+                            float(self.coat_policy.origin_xyz[0]),
+                            float(self.coat_policy.origin_xyz[1]),
                             self.cfg.plate_top_z_m + self.cfg.nozzle_clearance_m + self.cfg.weigh_lift_z_m,
                         ]
                     )
@@ -3287,8 +3285,8 @@ class PickAndCoatBottlePolicy:
                 self.transport_start_mid = mid_cur.copy()
                 self.transport_goal_mid = self._inv_mid_for_coating_nozzle(
                     [
-                        self.cfg.path_origin_xy_m[0],
-                        self.cfg.path_origin_xy_m[1],
+                        float(self.coat_policy.origin_xyz[0]),
+                        float(self.coat_policy.origin_xyz[1]),
                         self.cfg.plate_top_z_m + self.cfg.nozzle_clearance_m + self.cfg.weigh_lift_z_m,
                     ]
                 )

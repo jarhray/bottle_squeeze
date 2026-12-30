@@ -29,6 +29,14 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import mujoco
 import numpy as np
 
+from .car_glass_workpiece import (
+    CarGlassPerimeterTrajectory,
+    build_car_glass_body_and_fixture_xml,
+    build_car_glass_mjcf_assets,
+    build_workcell_trajectory,
+    get_workcell_path_origin_xy,
+    is_car_glass_workpiece,
+)
 from .config import FR3_JOINT_NAMES, WorkcellConfig
 from .fr3_kinematics_mj import (
     FR3Kinematics,
@@ -101,10 +109,20 @@ def _plate_plane_pose(
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Return (plate_center_top_xyz, R_plate) in FR3 base frame.
-    Tilt is anchored at the center of the coating plate `(plate_cx, plate_cy, plate_top_z_m + plate_z_offset_m)`.
-    For Scene 3 (path_yaw_deg = +20 deg), `plate_roll_deg` tilts around the Leg 1 path tangent axis,
-    and `plate_pitch_deg` tilts around the axis perpendicular to Leg 1!
+    For `car_glass`, tilt is anchored at `glass_center_xy_m` and `R_plate`'s local X/Y axes align
+    with the car-glass local frame (`R_yaw @ R_local`) so visual STL meshes sit flush on the tilted plane.
+    For legacy `flat_plate`, tilt is anchored at the midpoint of the L-corner bounding area.
     """
+    if is_car_glass_workpiece(cfg):
+        g_xy = getattr(cfg, "glass_center_xy_m", [0.502, 0.024])
+        cx, cy = float(g_xy[0]), float(g_xy[1])
+        cz = float(cfg.plate_top_z_m) + float(plate_z_offset_m)
+        yaw_g = math.radians(float(getattr(cfg, "glass_yaw_deg", 25.0)))
+        R_yaw = rpy_to_rotmat(0.0, 0.0, yaw_g)
+        R_local = rpy_to_rotmat(math.radians(plate_roll_deg), math.radians(plate_pitch_deg), 0.0)
+        R_plate = R_yaw @ R_local
+        return np.array([cx, cy, cz], dtype=np.float64), R_plate
+
     ox, oy = float(cfg.path_origin_xy_m[0]), float(cfg.path_origin_xy_m[1])
     yaw_p = math.radians(float(getattr(cfg, "path_yaw_deg", 0.0)))
     # Anchor tilt at midpoint of L-corner bounding area
@@ -171,10 +189,10 @@ def _build_sponge_50ml_xml(cfg: WorkcellConfig) -> str:
         <joint name="j_sponge_valve" type="slide" axis="0 0 1" range="0.0 0.0046"
                stiffness="1000.0" damping="18.0" springref="-0.0014"
                solreflimit="0.003 1.0" solimplimit="0.96 0.99 0.0002"/>
-        <!-- Domed blue sponge pad (contact apex at z_b = 0.000 m when valve closed) -->
+        <!-- Domed blue sponge pad (contact apex at z_b = 0.000 m when valve closed; wet primer on smooth glass) -->
         <geom name="col_sponge_tip" type="ellipsoid" pos="0 0 -0.0015" size="0.0095 0.0095 0.0060"
               rgba="0.20 0.62 0.94 1.0" contype="1" conaffinity="4"
-              friction="0.30 0.003 0.001" condim="3" solref="0.009 1.0" solimp="0.88 0.95 0.001"/>
+              friction="0.16 0.003 0.001" condim="3" solref="0.009 1.0" solimp="0.88 0.95 0.001"/>
         <geom name="sponge_collar_vis" type="cylinder" pos="0 0 0.0010" size="0.0098 0.0022"
               rgba="0.16 0.54 0.86 1.0" contype="0" conaffinity="0"/>
       </body>
@@ -277,39 +295,63 @@ def build_fr3_paxini_primer_xml(
 
     plate_anchor, R_plate = _plate_plane_pose(cfg, plate_z_offset_m, plate_pitch_deg, plate_roll_deg)
     plate_quat = rotmat_to_quat_wxyz(R_plate)
-    # Plate slab thickness = 20 mm (half-height 10 mm), so body origin is 10 mm below plate_anchor along -n_plate
-    plate_body_pos = plate_anchor - 0.010 * R_plate[:, 2]
+    use_car_glass = is_car_glass_workpiece(cfg)
+    origin_xy = get_workcell_path_origin_xy(cfg)
+    ox, oy = float(origin_xy[0]), float(origin_xy[1])
 
-    # Guide line on tilted plate (in plate local frame!)
-    ox, oy = float(cfg.path_origin_xy_m[0]), float(cfg.path_origin_xy_m[1])
-    yaw_p = math.radians(float(getattr(cfg, "path_yaw_deg", 0.0)))
-    L1, R_arc, L2 = float(cfg.l_leg1_m), float(cfg.l_radius_m), float(cfg.l_leg2_m)
-    cp, sp = math.cos(yaw_p), math.sin(yaw_p)
-    R2 = np.array([[cp, -sp], [sp, cp]], dtype=np.float64)
-
-    def _to_plate_local(wx: float, wy: float, z_above: float = 0.0004) -> np.ndarray:
-        z_surf, n_p = plate_surface_z_and_normal((wx, wy), plate_anchor, R_plate)
-        p_w = np.array([wx, wy, z_surf], dtype=np.float64) + z_above * n_p
-        return R_plate.T @ (p_w - plate_body_pos)
-
-    guide_geoms: List[str] = []
-    # Sample 28 clean dots along L-corner guide
-    guide_pts: List[Tuple[float, float]] = []
-    for f in np.linspace(0.0, 1.0, 10):
-        guide_pts.append((float(f) * L1, 0.0))
-    for k in range(1, 9):
-        th = (k / 9.0) * (0.5 * math.pi)
-        guide_pts.append((L1 + R_arc * math.sin(th), R_arc * (1.0 - math.cos(th))))
-    for f in np.linspace(0.0, 1.0, 10):
-        guide_pts.append((L1 + R_arc, R_arc + float(f) * L2))
-    for idx_g, (lx, ly) in enumerate(guide_pts):
-        v = R2 @ np.array([lx, ly], dtype=np.float64)
-        p_loc = _to_plate_local(ox + float(v[0]), oy + float(v[1]), z_above=0.0003)
-        guide_geoms.append(
-            f'      <geom name="lguide_{idx_g}" type="cylinder" pos="{_fmt_vec(p_loc)}" '
-            f'size="0.0022 0.00025" rgba="0.18 0.52 0.62 0.55" contype="0" conaffinity="0"/>'
+    if use_car_glass:
+        workpiece_assets_xml = build_car_glass_mjcf_assets(scale=float(getattr(cfg, "glass_scale", 1.0)))
+        workpiece_body_xml = build_car_glass_body_and_fixture_xml(
+            cfg=cfg,
+            plate_anchor=plate_anchor,
+            R_plate=R_plate,
+            plate_quat_wxyz=plate_quat,
+            table_z_m=0.0,
+            conaffinity_plate=1,
         )
-    guide_str = "\n".join(guide_geoms)
+    else:
+        workpiece_assets_xml = ""
+        # Plate slab thickness = 20 mm (half-height 10 mm), so body origin is 10 mm below plate_anchor along -n_plate
+        plate_body_pos = plate_anchor - 0.010 * R_plate[:, 2]
+        yaw_p = math.radians(float(getattr(cfg, "path_yaw_deg", 0.0)))
+        L1, R_arc, L2 = float(cfg.l_leg1_m), float(cfg.l_radius_m), float(cfg.l_leg2_m)
+        cp, sp = math.cos(yaw_p), math.sin(yaw_p)
+        R2 = np.array([[cp, -sp], [sp, cp]], dtype=np.float64)
+
+        def _to_plate_local(wx: float, wy: float, z_above: float = 0.0004) -> np.ndarray:
+            z_surf, n_p = plate_surface_z_and_normal((wx, wy), plate_anchor, R_plate)
+            p_w = np.array([wx, wy, z_surf], dtype=np.float64) + z_above * n_p
+            return R_plate.T @ (p_w - plate_body_pos)
+
+        guide_geoms: List[str] = []
+        guide_pts: List[Tuple[float, float]] = []
+        for f in np.linspace(0.0, 1.0, 10):
+            guide_pts.append((float(f) * L1, 0.0))
+        for k in range(1, 9):
+            th = (k / 9.0) * (0.5 * math.pi)
+            guide_pts.append((L1 + R_arc * math.sin(th), R_arc * (1.0 - math.cos(th))))
+        for f in np.linspace(0.0, 1.0, 10):
+            guide_pts.append((L1 + R_arc, R_arc + float(f) * L2))
+        for idx_g, (lx, ly) in enumerate(guide_pts):
+            v = R2 @ np.array([lx, ly], dtype=np.float64)
+            p_loc = _to_plate_local(ox + float(v[0]), oy + float(v[1]), z_above=0.0003)
+            guide_geoms.append(
+                f'      <geom name="lguide_{idx_g}" type="cylinder" pos="{_fmt_vec(p_loc)}" '
+                f'size="0.0022 0.00025" rgba="0.18 0.52 0.62 0.55" contype="0" conaffinity="0"/>'
+            )
+        guide_str = "\n".join(guide_geoms)
+        workpiece_body_xml = f"""    <!-- Elevated anodized workpiece fixture pedestal (keeps FR3 wrist clear for short 50 mL & 120 mL bottles!) -->
+    <geom name="fixture_pedestal" type="cylinder" pos="{plate_anchor[0]:.4f} {plate_anchor[1]:.4f} {max(0.005, 0.5 * (plate_anchor[2] - 0.012)):.4f}"
+          size="0.068 {max(0.005, 0.5 * (plate_anchor[2] - 0.012)):.4f}" rgba="0.34 0.37 0.42 1.0"
+          contype="4" conaffinity="1" friction="0.6 0.005 0.001"/>
+
+    <!-- Tilted/offset workpiece coating plate (real physical contact plane, compact 230x230 mm fixture!) -->
+    <body name="test_plate_body" pos="{_fmt_vec(plate_body_pos)}" quat="{_fmt_vec(plate_quat)}">
+      <geom name="test_plate" type="box" pos="0 0 0" size="0.115 0.115 0.010"
+            material="plate_mat" contype="4" conaffinity="1"
+            friction="0.34 0.003 0.001" condim="3" solref="0.007 1.0" solimp="0.90 0.96 0.001"/>
+{guide_str}
+    </body>"""
 
     # Dynamic painted wet-film stripe segments (worldbody, updated in place during wiping!)
     is_felt = cfg.task_type == "felt_chisel_120ml"
@@ -343,24 +385,27 @@ def build_fr3_paxini_primer_xml(
   <visual>
     <global offwidth="1280" offheight="720"/>
     <quality shadowsize="2048"/>
-    <headlight diffuse="0.72 0.72 0.74" ambient="0.32 0.32 0.34" specular="0.30 0.30 0.30"/>
+    <headlight diffuse="0.56 0.56 0.58" ambient="0.26 0.27 0.30" specular="0.22 0.22 0.22"/>
+    <rgba haze="0.92 0.94 0.97 1"/>
   </visual>
 
   <asset>
-    <texture name="grid" type="2d" builtin="checker" rgb1="0.88 0.90 0.92" rgb2="0.81 0.84 0.87" width="512" height="512"/>
-    <material name="table_mat" texture="grid" texrepeat="12 12" reflectance="0.08"/>
+    <texture type="skybox" builtin="gradient" rgb1="0.88 0.91 0.95" rgb2="0.74 0.80 0.87" width="512" height="512"/>
+    <texture name="grid" type="2d" builtin="checker" rgb1="0.80 0.83 0.87" rgb2="0.72 0.76 0.80" width="512" height="512"/>
+    <material name="table_mat" texture="grid" texrepeat="12 12" reflectance="0.0" specular="0.04"/>
     <material name="plate_mat" rgba="0.22 0.25 0.30 1.0" roughness="0.32" specular="0.25"/>
+{workpiece_assets_xml}
 {fr3_assets}
 {hand_assets}
   </asset>
 
   <worldbody>
-    <light pos="0.6 -0.8 1.9" dir="-0.15 0.25 -1" diffuse="0.92 0.92 0.90"/>
-    <light pos="0.9 0.9 1.5" dir="-0.3 -0.3 -1" diffuse="0.48 0.50 0.56"/>
+    <light pos="0.6 -0.8 1.9" dir="-0.15 0.25 -1" diffuse="0.68 0.68 0.66"/>
+    <light pos="0.9 0.9 1.5" dir="-0.3 -0.3 -1" diffuse="0.38 0.40 0.44"/>
 
-    <camera name="main_cam" pos="1.10 -0.58 0.52" xyaxes="0.58 0.81 0.00 -0.34 0.24 0.91" fovy="40"/>
-    <camera name="close_cam" pos="{'0.78 0.30 0.26' if is_felt else '0.84 -0.30 0.24'}" xyaxes="{'-0.70 0.71 0.00 -0.36 -0.35 0.86' if is_felt else '0.72 0.69 0.00 -0.26 0.27 0.93'}" fovy="35"/>
-    <camera name="top_cam" pos="0.56 0.00 0.60" xyaxes="1 0 0 0 1 0" fovy="36"/>
+    <camera name="main_cam" pos="1.06 -0.56 0.52" xyaxes="0.58 0.81 0.00 -0.34 0.24 0.91" fovy="40"/>
+    <camera name="close_cam" pos="{'0.76 -0.26 0.28' if use_car_glass else ('0.78 0.30 0.26' if is_felt else '0.84 -0.30 0.24')}" xyaxes="{'0.72 0.69 0.00 -0.34 0.36 0.87' if use_car_glass else ('-0.70 0.71 0.00 -0.36 -0.35 0.86' if is_felt else '0.72 0.69 0.00 -0.26 0.27 0.93')}" fovy="38"/>
+    <camera name="top_cam" pos="{plate_anchor[0]:.4f} {plate_anchor[1]:.4f} {plate_anchor[2] + 0.44:.4f}" xyaxes="1 0 0 0 1 0" fovy="36"/>
     <camera name="third_person_rgbd" pos="{_fmt_vec(cam_pos)}" quat="{_fmt_vec(cam_quat)}" fovy="{float(cfg.third_person_cam_fovy_deg):.3f}"/>
 
     <!-- Optical bench tabletop (always at z = 0.0 m) + elevated pickup dock pedestal (z_top = pickup_table_z_m) -->
@@ -372,18 +417,7 @@ def build_fr3_paxini_primer_xml(
     <geom name="pickup_zone_pad" type="box" pos="{px_mid:.4f} {py_mid:.4f} 0.0004"
           size="{px_h:.4f} {py_h:.4f} 0.0004" rgba="0.16 0.56 0.68 0.22" contype="0" conaffinity="0"/>
 
-    <!-- Elevated anodized workpiece fixture pedestal (keeps FR3 wrist clear for short 50 mL & 120 mL bottles!) -->
-    <geom name="fixture_pedestal" type="cylinder" pos="{plate_anchor[0]:.4f} {plate_anchor[1]:.4f} {max(0.005, 0.5 * (plate_anchor[2] - 0.012)):.4f}"
-          size="0.068 {max(0.005, 0.5 * (plate_anchor[2] - 0.012)):.4f}" rgba="0.34 0.37 0.42 1.0"
-          contype="4" conaffinity="1" friction="0.6 0.005 0.001"/>
-
-    <!-- Tilted/offset workpiece coating plate (real physical contact plane, compact 230x230 mm fixture!) -->
-    <body name="test_plate_body" pos="{_fmt_vec(plate_body_pos)}" quat="{_fmt_vec(plate_quat)}">
-      <geom name="test_plate" type="box" pos="0 0 0" size="0.115 0.115 0.010"
-            material="plate_mat" contype="4" conaffinity="1"
-            friction="0.34 0.003 0.001" condim="3" solref="0.007 1.0" solimp="0.90 0.96 0.001"/>
-{guide_str}
-    </body>
+{workpiece_body_xml}
 
     <!-- Dynamic painted wet-film primer stripe -->
 {stripe_geoms}
@@ -460,7 +494,7 @@ class MuJoCoFR3PaxiniPrimerBackend(RobotBackend):
         self.n_hand_joints = 15
         self.n_hand_act = 7
         self.control_dt = 1.0 / float(cfg.policy_hz)
-        self.num_stripes = 240
+        self.num_stripes = 460 if is_car_glass_workpiece(cfg) else 240
 
         self._tp_renderer: Optional[mujoco.Renderer] = None
         self._palm_renderer: Optional[mujoco.Renderer] = None
@@ -531,7 +565,7 @@ class MuJoCoFR3PaxiniPrimerBackend(RobotBackend):
         }
         self.palm_col_gid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "col_palm")
         # Realistic PaXini DexH15 material contrast: smooth ABS/Al palm & proximal shells (mu=0.08)
-        # vs grippy rubberized silicone PX6AX-GEN3 fingertip domes (mu=1.35) -> prevents palm shear bypass!
+        # vs grippy rubberized silicone PX6AX-GEN3 fingertip domes (mu=1.35) -> preserves calibrated Mode 1+3 transfer!
         tip_gid_set = set(self.tip_geom_ids.values())
         for gid in range(self.model.ngeom):
             bname = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, self.model.geom_bodyid[gid]) or ""
@@ -1007,21 +1041,28 @@ class MuJoCoFR3PaxiniPrimerBackend(RobotBackend):
                 mujoco.mj_step(self.model, self.data)
             self.refresh_third_person_detection()
         else:
-            # Start cleanly pinched in-hand above L-corner origin (`+22 mm` hover above nominal plate!)
-            # For Scene 3 (`felt_chisel_120ml`), hand_yaw = path_yaw_rad + pi/2 so -X_hf aligns with Leg 1 tangent
-            # and +Z_hf aligns with the 15 mm wool-felt chisel width (100% inside FR3's [+20..+110 deg] sweet spot!).
-            init_yaw = (
-                math.radians(float(self.cfg.path_yaw_deg)) + 0.5 * math.pi
-                if self.is_felt
-                else float(self.cfg.hand_approach_yaw_rad)
-            )
+            # Start cleanly pinched in-hand above path origin (`+42 mm` hover above nominal workpiece!)
+            traj_init = build_workcell_trajectory(self.cfg)
+            origin_xy = get_workcell_path_origin_xy(self.cfg)
+            if self.is_felt:
+                if isinstance(traj_init, CarGlassPerimeterTrajectory):
+                    init_yaw = traj_init.desired_chisel_hand_yaw_rad(0.0, stroke_idx=0)
+                else:
+                    init_yaw = math.radians(float(self.cfg.path_yaw_deg)) + 0.5 * math.pi
+            elif isinstance(traj_init, CarGlassPerimeterTrajectory):
+                init_yaw = math.radians(92.0)
+            else:
+                init_yaw = float(self.cfg.hand_approach_yaw_rad)
             R_hf = desired_hand_flange_rotmat(init_yaw)
-            p_tip_hf = np.asarray(self.cfg.bottle_nozzle_in_hand_flange_m, dtype=np.float64)
+            p_tip_grasp_hf = np.asarray(self.cfg.bottle_nozzle_in_hand_flange_m, dtype=np.float64)
+            p_tip_coat_hf = p_tip_grasp_hf + np.asarray(getattr(self.cfg, "coating_nozzle_offset_hf_m", (0.0, 0.0, 0.0)), dtype=np.float64)
             # +42 mm nominal hover guarantees 100% free-air HOVER_TARE even under ±8 mm offset + ±6° tilt!
             z_start = float(self.cfg.plate_top_z_m) + 0.042
-            p_tip_w = np.array([float(self.cfg.path_origin_xy_m[0]), float(self.cfg.path_origin_xy_m[1]), z_start], dtype=np.float64)
-            T_hf = make_tf(p_tip_w - R_hf @ p_tip_hf, R_hf)
+            p_tip_w = np.array([float(origin_xy[0]), float(origin_xy[1]), z_start], dtype=np.float64)
+            T_hf = make_tf(p_tip_w - R_hf @ p_tip_coat_hf, R_hf)
             T_flange0 = T_hf @ self.T_hf_flange
+            # Spawn bottle at exact grasp frame inside hand (settles right onto p_tip_coat_hf -> dead center on frit!)
+            p_bot_spawn_w = T_hf[:3, 3] + R_hf @ p_tip_grasp_hf
             ik0 = self.kin.solve_ik(T_flange0, self.cfg.fr3_grasp_seed_rad, q_nominal=self.cfg.fr3_grasp_seed_rad)
             if not ik0.success:
                 raise RuntimeError(f"Primer initial in_hand IK failed: {ik0}")
@@ -1047,7 +1088,7 @@ class MuJoCoFR3PaxiniPrimerBackend(RobotBackend):
                 R_bot = np.column_stack([R_hf[:, 0], R_hf[:, 2], R_hf[:, 1]])
                 if np.linalg.det(R_bot) < 0.0:
                     R_bot[:, 1] *= -1.0
-            self.data.qpos[b_adr : b_adr + 3] = p_tip_w
+            self.data.qpos[b_adr : b_adr + 3] = p_bot_spawn_w
             self.data.qpos[b_adr + 3 : b_adr + 7] = rotmat_to_quat_wxyz(R_bot)
             mujoco.mj_forward(self.model, self.data)
 
@@ -1060,7 +1101,7 @@ class MuJoCoFR3PaxiniPrimerBackend(RobotBackend):
                 for i, aid in enumerate(self.hand_act_ids):
                     self.data.ctrl[aid] = qc[i]
                 if k < 160:
-                    self.data.qpos[b_adr : b_adr + 3] = p_tip_w
+                    self.data.qpos[b_adr : b_adr + 3] = p_bot_spawn_w
                     self.data.qpos[b_adr + 3 : b_adr + 7] = rotmat_to_quat_wxyz(R_bot)
                     self.data.qvel[b_dadr : b_dadr + 6] = 0.0
                 mujoco.mj_step(self.model, self.data)
@@ -1088,7 +1129,7 @@ class MuJoCoFR3PaxiniPrimerBackend(RobotBackend):
 
         f_n = cm["tip_force_n"]
         gid = self.stripe_gids[self.stripe_idx]
-        p_dot = np.array([tip_pos[0], tip_pos[1], z_surf], dtype=np.float64) + 0.0007 * n_p
+        p_dot = np.array([tip_pos[0], tip_pos[1], z_surf], dtype=np.float64) + 0.00105 * n_p
         self.model.geom_pos[gid] = p_dot
 
         if self.is_felt:
@@ -1102,32 +1143,32 @@ class MuJoCoFR3PaxiniPrimerBackend(RobotBackend):
             R_dot = np.column_stack([x_axis, y_axis, n_p])
             self.model.geom_quat[gid] = rotmat_to_quat_wxyz(R_dot)
             w_m = max(0.002, cm["effective_stripe_width_mm"] * 0.001)
-            self.model.geom_size[gid] = [0.5 * w_m, 0.0026, 0.0004]
-            # Color: dry/lifted = gray; one-edge tilt = yellow; full-width optimal = crisp teal-blue; crush = red-amber
+            self.model.geom_size[gid] = [0.5 * w_m, 0.0026, 0.00042]
+            # Opaque (alpha=1.0) so hardware Z-buffer always draws wet film cleanly ON TOP of matte-black frit!
             if f_n < 0.45 or self.felt_saturation < 0.22:
-                rgba = [0.58, 0.60, 0.64, 0.45]
+                rgba = [0.58, 0.60, 0.64, 1.0]
             elif f_n > float(self.cfg.crush_force_limit_n):
-                rgba = [0.92, 0.28, 0.14, 0.90]
+                rgba = [0.94, 0.30, 0.14, 1.0]
             elif cm["both_edges_contact"] < 0.5:
-                rgba = [0.92, 0.72, 0.18, 0.78]
+                rgba = [0.94, 0.74, 0.18, 1.0]
             else:
-                rgba = [0.10, 0.72, 0.88, 0.88]
+                rgba = [0.10, 0.76, 0.92, 1.0]
             self.model.geom_rgba[gid] = rgba
         else:
             self.model.geom_quat[gid] = rotmat_to_quat_wxyz(self.R_plate)
             if f_n < 1.45 or cm["valve_disp_mm"] < 0.08:
                 # Dry skip (valve stayed closed!)
-                self.model.geom_size[gid] = [0.0055, 0.00035, 0.00035]
-                self.model.geom_rgba[gid] = [0.58, 0.60, 0.64, 0.42]
+                self.model.geom_size[gid] = [0.0055, 0.00038, 0.00038]
+                self.model.geom_rgba[gid] = [0.58, 0.60, 0.64, 1.0]
             elif f_n > float(self.cfg.crush_force_limit_n):
                 # Crushed sponge / primer puddle overflow
-                self.model.geom_size[gid] = [0.0125, 0.00055, 0.00055]
-                self.model.geom_rgba[gid] = [0.92, 0.28, 0.14, 0.90]
+                self.model.geom_size[gid] = [0.0120, 0.00050, 0.00050]
+                self.model.geom_rgba[gid] = [0.94, 0.30, 0.14, 1.0]
             else:
                 # Optimal pressed-valve wet film!
-                r_dot = float(np.clip(0.0080 + 0.0007 * (f_n - 1.6), 0.0080, 0.0108))
+                r_dot = float(np.clip(0.0078 + 0.00065 * (f_n - 1.6), 0.0078, 0.0102))
                 self.model.geom_size[gid] = [r_dot, 0.00045, 0.00045]
-                self.model.geom_rgba[gid] = [0.14, 0.68, 0.94, 0.88]
+                self.model.geom_rgba[gid] = [0.14, 0.74, 0.98, 1.0]
 
         self.stripe_idx += 1
         self.last_stripe_xy = tip_pos[:2].copy()
@@ -1180,10 +1221,16 @@ class MuJoCoFR3PaxiniPrimerBackend(RobotBackend):
         if self.is_felt:
             ds_m = float(np.linalg.norm(tip_now[:2] - prev_tip[:2]))
             if cm["tip_force_n"] >= 0.45:
-                self.felt_saturation -= 2.40 * ds_m  # ~0.38 consumed over 160 mm L-corner -> dries out without PP feed!
+                # Over 455 mm car-glass perimeter (~2.8x L-corner), rate 1.45/m consumes ~0.66 total ->
+                # dries out completely (<0.15) without PP belly micro-squeeze pulses, stays rich (>0.50) with tactile feed!
+                consume_rate = 1.45 if is_car_glass_workpiece(self.cfg) else 2.40
+                self.felt_saturation -= consume_rate * ds_m
+            # Track true relaxed PP belly baseline (after initial grasp settle, resting pp drops ~0.24 mm!)
+            if self.sim_time_s >= 0.45 and cm["pp_compress_mm"] < self.pp_belly_baseline_mm:
+                self.pp_belly_baseline_mm = float(cm["pp_compress_mm"])
             pp_net = max(0.0, cm["pp_compress_mm"] - self.pp_belly_baseline_mm)
-            if pp_net > 0.04:
-                self.felt_saturation += 1.45 * (pp_net - 0.04) * self.control_dt
+            if pp_net > 0.08:
+                self.felt_saturation += 4.20 * (pp_net - 0.08) * self.control_dt
             self.felt_saturation = float(np.clip(self.felt_saturation, 0.0, 1.0))
         cm["felt_saturation"] = float(self.felt_saturation)
         self.last_contact_metrics = cm

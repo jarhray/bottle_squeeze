@@ -182,7 +182,7 @@ def eval_scene2_sponge_valve(cfg2: WorkcellConfig) -> Tuple[Dict[str, dict], Dic
             )
             be = MuJoCoFR3PaxiniPrimerBackend(cfg2, dr_cfg=dr, update_visuals=False, start_mode="in_hand", seed=42)
             pol = DirectContactPrimerPolicy(cfg2, kin=be.kin, mode=mode_name)
-            logs = run_primer_episode(be, pol, cfg2, max_steps=190)
+            logs = run_primer_episode(be, pol, cfg2, max_steps=460)
             m = compute_primer_metrics(logs, cfg2)
             if key == "pitch_p35":
                 act = logs["phase"] == "WIPE_COAT"
@@ -208,7 +208,7 @@ def eval_scene2_sponge_valve(cfg2: WorkcellConfig) -> Tuple[Dict[str, dict], Dic
     )
     be_ap = MuJoCoFR3PaxiniPrimerBackend(cfg2, dr_cfg=dr_ap, update_visuals=False, start_mode="table_upright", seed=42)
     pol_ap = PickAndPrimePolicy(cfg2, kin=be_ap.kin, coat_mode="tactile_closed_loop", return_bottle_after_coat=True)
-    logs_ap = run_primer_episode(be_ap, pol_ap, cfg2, max_steps=680)
+    logs_ap = run_primer_episode(be_ap, pol_ap, cfg2, max_steps=940)
     m_ap = compute_primer_metrics(logs_ap, cfg2)
     m_ap["done"] = bool(pol_ap.is_done)
     m_ap["grasp_verified"] = bool(pol_ap.grasp_verified)
@@ -247,7 +247,7 @@ def eval_scene3_felt_chisel(cfg3: WorkcellConfig) -> Tuple[Dict[str, dict], Dict
             )
             be = MuJoCoFR3PaxiniPrimerBackend(cfg3, dr_cfg=dr, update_visuals=False, start_mode="in_hand", seed=42)
             pol = DirectContactPrimerPolicy(cfg3, kin=be.kin, mode=mode_name)
-            logs = run_primer_episode(be, pol, cfg3, max_steps=210)
+            logs = run_primer_episode(be, pol, cfg3, max_steps=560)
             m = compute_primer_metrics(logs, cfg3)
             if key in ("roll_p6", "roll_m6") and mode_name == "tactile_closed_loop":
                 act = logs["phase"] == "WIPE_COAT"
@@ -276,7 +276,7 @@ def eval_scene3_felt_chisel(cfg3: WorkcellConfig) -> Tuple[Dict[str, dict], Dict
     )
     be_ap = MuJoCoFR3PaxiniPrimerBackend(cfg3, dr_cfg=dr_ap, update_visuals=False, start_mode="table_upright", seed=42)
     pol_ap = PickAndPrimePolicy(cfg3, kin=be_ap.kin, coat_mode="tactile_closed_loop", return_bottle_after_coat=True)
-    logs_ap = run_primer_episode(be_ap, pol_ap, cfg3, max_steps=680)
+    logs_ap = run_primer_episode(be_ap, pol_ap, cfg3, max_steps=1040)
     m_ap = compute_primer_metrics(logs_ap, cfg3)
     m_ap["done"] = bool(pol_ap.is_done)
     m_ap["grasp_verified"] = bool(pol_ap.grasp_verified)
@@ -503,7 +503,7 @@ def render_three_scenes_dashboard(
     _draw_grouped_bars(
         draw,
         (28, r2_y0, 1140, r2_y1),
-        "场景 2（50mL 蓝海绵按压阀瓶，FR3 ±1.8N 腕力噪声）：有效湿膜覆盖率 (% ↑)",
+        "场景 2（车窗玻璃 360° 黑边，50mL 蓝海绵按压阀瓶）：有效湿膜覆盖率 (% ↑)",
         [s2[k]["label_zh"] for k in s2_keys],
         [
             ("位置开环", [s2[k]["position_only"]["wet_coverage_pct"] for k in s2_keys], col_pos),
@@ -516,15 +516,15 @@ def render_three_scenes_dashboard(
     _draw_xy_plot(
         draw,
         (1164, r2_y0, W - 28, r2_y1),
-        "场景 2 真实按压接触力曲线 (+4mm 高偏 & +3.5° 倾角板)",
+        "场景 2 车窗玻璃 360° 边缘接触力曲线 (+4mm 高偏 & +3.5° 倾角)",
         [
             ("位置开环", s2_traces["position_only"]["s_mm"], s2_traces["position_only"]["true_f"], col_pos, 3),
             ("FR3腕力", s2_traces["wrist_only"]["s_mm"], s2_traces["wrist_only"]["true_f"], col_wrs, 3),
             ("PaXini触觉", s2_traces["tactile_closed_loop"]["s_mm"], s2_traces["tactile_closed_loop"]["true_f"], col_tac, 4),
         ],
-        x_lim=(0.0, 175.0),
+        x_lim=(0.0, 460.0),
         y_lim=(0.0, 8.2),
-        x_label="L 型擦拭弧长 s (mm)",
+        x_label="车窗玻璃 360° 边缘弧长 s (mm)",
         y_label="接触力(N)",
         h_lines=[
             (1.6, "1.6N 开阀下限", (105, 115, 128)),
@@ -540,7 +540,7 @@ def render_three_scenes_dashboard(
     _draw_grouped_bars(
         draw,
         (28, r3_y0, 1140, r3_y1),
-        "场景 3（XM-DT15 15mm 羊毛毡斜坡涂布）：全宽双边湿膜覆盖率 (% ↑)",
+        "场景 3（车窗玻璃 360° 黑边，XM-DT15 15mm 羊毛毡）：全宽双边湿膜覆盖率 (% ↑)",
         [s3[k]["label_zh"] for k in s3_keys],
         [
             ("位置开环", [s3[k]["position_only"]["wet_coverage_pct"] for k in s3_keys], col_pos),
@@ -553,19 +553,19 @@ def render_three_scenes_dashboard(
     _draw_xy_plot(
         draw,
         (1164, r3_y0, W - 28, r3_y1),
-        "场景 3 世界系双轴滚转角自适应调平 (+6°/-6° 坡 → 90° 拐角自动回零)",
+        "场景 3 车窗玻璃 360° 边缘世界系双轴滚转自适应调平 (+6°/-6° 倾角)",
         [
-            ("+6°横倾坡滚转角", s3_traces["roll_p6"]["s_mm"], s3_traces["roll_p6"]["roll_corr_deg"], col_tac, 4),
-            ("-6°横倾坡滚转角", s3_traces["roll_m6"]["s_mm"], s3_traces["roll_m6"]["roll_corr_deg"], col_teal, 4),
+            ("+6°倾角滚转角", s3_traces["roll_p6"]["s_mm"], s3_traces["roll_p6"]["roll_corr_deg"], col_tac, 4),
+            ("-6°倾角滚转角", s3_traces["roll_m6"]["s_mm"], s3_traces["roll_m6"]["roll_corr_deg"], col_teal, 4),
         ],
-        x_lim=(0.0, 165.0),
+        x_lim=(0.0, 460.0),
         y_lim=(-8.5, 8.5),
-        x_label="L 型涂布弧长 s (mm)  [s=75..100mm 为 90° 切向转角]",
+        x_label="车窗玻璃 360° 边缘弧长 s (mm)  [s≈225mm 空中 180° 换向]",
         y_label="滚转(°)",
         h_lines=[
-            (6.0, "+6° Leg1 坡度", (140, 155, 175)),
-            (0.0, "0° Leg2 归零", (110, 120, 132)),
-            (-6.0, "-6° Leg1 坡度", (140, 155, 175)),
+            (6.0, "+6° 玻璃倾角", (140, 155, 175)),
+            (0.0, "0° 水平", (110, 120, 132)),
+            (-6.0, "-6° 玻璃倾角", (140, 155, 175)),
         ],
     )
 
@@ -679,14 +679,14 @@ def render_primer_demo_and_storyboard(
         ]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    # Key storyboard snapshots (6 clean stages)
+    # Key storyboard snapshots (6 clean stages along 360° car-glass frit perimeter)
     stage_targets = [
         ("1. 视觉定位与精密捏取", {"GRASP_CLOSE"}),
-        ("2. 180° 翻转运抵斜坡工位", {"FLIP_180", "TRANSPORT_TO_PLATE"}),
-        ("3. 触觉轻触探测与建力", {"VALVE_PRIME"}),
-        ("4. 第一边闭环湿膜擦涂", {"WIPE_COAT_EARLY"}),
-        ("5. 90° 拐角与第二边涂布", {"WIPE_COAT_LATE"}),
-        ("6. 抬离翻转并立瓶归还", {"RETURN_PLACE", "RETURN_RELEASE", "DONE"}),
+        ("2. 180° 翻转运抵车窗玻璃工位", {"FLIP_180", "TRANSPORT_TO_PLATE"}),
+        ("3. 触觉轻触探测与黑边建力", {"VALVE_PRIME"}),
+        ("4. 后窗立柱与下沿黑边涂布", {"WIPE_COAT_EARLY"}),
+        ("5. A柱斜边与车顶黑边闭环合龙", {"WIPE_COAT_LATE"}),
+        ("6. 360° 完涂抬离并立瓶归还", {"RETURN_PLACE", "RETURN_RELEASE", "DONE"}),
     ]
     captured: Dict[str, Image.Image] = {}
     logs_acc: Dict[str, List] = {
@@ -695,7 +695,8 @@ def render_primer_demo_and_storyboard(
         "true_edge_balance": [], "true_stripe_width_mm": [], "true_bottle_slip_mm": [], "true_tilt_vs_plate_deg": [],
     }
 
-    for step in range(680):
+    max_demo_steps = 1040 if cfg.task_type == "felt_chisel_120ml" else 940
+    for step in range(max_demo_steps):
         act = pol.act(obs)
         be.send_action(act)
         obs = be.get_observation()
@@ -718,16 +719,16 @@ def render_primer_demo_and_storyboard(
         snap_key = None
         if act.phase == "GRASP_CLOSE" and pol.phase_t >= 0.55 and "1. 视觉定位与精密捏取" not in captured:
             snap_key = "1. 视觉定位与精密捏取"
-        elif act.phase == "FLIP_180" and pol.phase_t >= 1.10 and "2. 180° 翻转运抵斜坡工位" not in captured:
-            snap_key = "2. 180° 翻转运抵斜坡工位"
-        elif act.phase == "VALVE_PRIME" and pol.coat_policy.phase_t >= 0.30 and "3. 触觉轻触探测与建力" not in captured:
-            snap_key = "3. 触觉轻触探测与建力"
-        elif act.phase == "WIPE_COAT" and 35.0 <= s_mm <= 65.0 and "4. 第一边闭环湿膜擦涂" not in captured:
-            snap_key = "4. 第一边闭环湿膜擦涂"
-        elif act.phase == "WIPE_COAT" and s_mm >= 118.0 and "5. 90° 拐角与第二边涂布" not in captured:
-            snap_key = "5. 90° 拐角与第二边涂布"
-        elif act.phase == "RETURN_RELEASE" and pol.phase_t >= 0.70 and "6. 抬离翻转并立瓶归还" not in captured:
-            snap_key = "6. 抬离翻转并立瓶归还"
+        elif act.phase == "FLIP_180" and pol.phase_t >= 1.10 and "2. 180° 翻转运抵车窗玻璃工位" not in captured:
+            snap_key = "2. 180° 翻转运抵车窗玻璃工位"
+        elif act.phase == "VALVE_PRIME" and pol.coat_policy.phase_t >= 0.30 and "3. 触觉轻触探测与黑边建力" not in captured:
+            snap_key = "3. 触觉轻触探测与黑边建力"
+        elif act.phase == "WIPE_COAT" and 140.0 <= s_mm <= 185.0 and "4. 后窗立柱与下沿黑边涂布" not in captured:
+            snap_key = "4. 后窗立柱与下沿黑边涂布"
+        elif act.phase == "WIPE_COAT" and s_mm >= 360.0 and "5. A柱斜边与车顶黑边闭环合龙" not in captured:
+            snap_key = "5. A柱斜边与车顶黑边闭环合龙"
+        elif act.phase == "RETURN_RELEASE" and pol.phase_t >= 0.70 and "6. 360° 完涂抬离并立瓶归还" not in captured:
+            snap_key = "6. 360° 完涂抬离并立瓶归还"
 
         if (proc is not None and step % 2 == 0) or (snap_key is not None):
             m_rgb = be.render_rgb("main_cam", 640, 480)
@@ -825,7 +826,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         plate_z_offset_m=0.002,
         plate_pitch_deg=2.5,
         plate_roll_deg=0.0,
-        title_zh="场景 2：50mL 蓝海绵按压阀底涂瓶 (FR3 + PaXini DexH15 精密三指捏取 + 3.0N 触觉闭环)",
+        title_zh="场景 2：车窗玻璃黑边 360° 底涂 — 50mL 蓝海绵按压阀瓶 (FR3 + DexH15 触觉闭环)",
         video_path=OUT_DIR / "fr3_paxini_scene2_sponge_demo.mp4",
         storyboard_path=OUT_DIR / "fig_scene2_sponge_storyboard.png",
         skip_video=args.no_video,
@@ -835,7 +836,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         plate_z_offset_m=0.002,
         plate_pitch_deg=0.0,
         plate_roll_deg=4.0,
-        title_zh="场景 3：120mL XM-DT15 羊毛毡平头底涂瓶 (90° 切向随动 + ±4° 斜坡触觉调平 + 15mm 全宽湿膜)",
+        title_zh="场景 3：车窗玻璃黑边 360° 底涂 — 120mL XM-DT15 15mm 羊毛毡平头刷 (双段换向+触觉调平)",
         video_path=OUT_DIR / "fr3_paxini_scene3_felt_demo.mp4",
         storyboard_path=OUT_DIR / "fig_scene3_felt_storyboard.png",
         skip_video=args.no_video,

@@ -33,6 +33,7 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
+from .car_glass_workpiece import is_car_glass_workpiece
 from .config import DEFAULT_WORKCELL_CONFIG, WorkcellConfig
 from .fr3_rh5dg2_scene import DomainRandomizationConfig, MuJoCoFR3RH5DG2Backend
 from .policies import PickAndCoatBottlePolicy, Sim2RealBottlePolicy
@@ -311,6 +312,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--plate-z-offset", type=float, default=0.0, help="Scene 2/3 simulated workpiece plate Z height offset (m)")
     parser.add_argument("--plate-pitch", type=float, default=0.0, help="Scene 2/3 simulated workpiece plate pitch (deg)")
     parser.add_argument("--plate-roll", type=float, default=0.0, help="Scene 2/3 simulated workpiece plate cross-slope roll (deg)")
+    parser.add_argument(
+        "--workpiece",
+        choices=("auto", "flat_plate", "car_glass"),
+        default="auto",
+        help="Override workpiece shape & path: 'car_glass' (flat automotive glass + 360° frit perimeter) or 'flat_plate' (L-corner)",
+    )
     parser.add_argument("--dr", action="store_true", help="Enable sensor noise/bias/latency + coarse camera extrinsic noise in sim mode")
     parser.add_argument("--view", action="store_true", help="Launch live interactive 3D MuJoCo viewer (--mode sim)")
 
@@ -355,15 +362,30 @@ def main(argv: Optional[List[str]] = None) -> int:
         cfg.enable_palm_ibvs = False
     if args.no_grasp_refine:
         cfg.enable_contact_audit_regrasp = False
+    if args.workpiece == "car_glass":
+        cfg.workpiece_shape = "car_glass"
+        cfg.path_type = "car_glass_perimeter"
+        if (
+            getattr(cfg, "task_type", "squeeze_500ml") == "squeeze_500ml"
+            and getattr(cfg, "hand_type", "rh5dg2") == "paxini_h15"
+            and all(abs(float(v)) < 1e-6 for v in getattr(cfg, "coating_nozzle_offset_hf_m", [0.0, 0.0, 0.0]))
+        ):
+            # Compensate settled 500 mL DexH15 nozzle Z_hf offset so 360° bead lands dead center on the 20 mm frit band!
+            cfg.coating_nozzle_offset_hf_m = [-0.0024, 0.0, -0.0443]
+    elif args.workpiece == "flat_plate":
+        cfg.workpiece_shape = "flat_plate"
+        cfg.path_type = "l_corner"
 
     is_primer = getattr(cfg, "task_type", "squeeze_500ml") in ("sponge_valve_50ml", "felt_chisel_120ml")
+    is_glass = is_car_glass_workpiece(cfg)
 
     if args.max_steps is not None:
         max_steps = int(args.max_steps)
     elif args.start_mode == "table_upright":
-        max_steps = (680 if is_primer else 640) if args.return_bottle else (520 if is_primer else 480)
+        extra_glass = 260 if is_glass else 0
+        max_steps = ((680 if is_primer else 640) if args.return_bottle else (520 if is_primer else 480)) + extra_glass
     else:
-        max_steps = 220 if is_primer else 260
+        max_steps = (480 if is_primer else 520) if is_glass else (220 if is_primer else 260)
     if args.mode == "live" and args.max_steps is None and cfg.fr3_relative_dynamics < 0.22:
         # Scale live step budget automatically for slow cautious `--dynamics` (e.g. 0.05 -> ~4.4x longer moves)
         dyn_scale = min(6.0, 0.22 / max(0.03, float(cfg.fr3_relative_dynamics)))

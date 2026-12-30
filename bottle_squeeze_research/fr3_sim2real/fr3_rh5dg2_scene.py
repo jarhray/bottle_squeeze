@@ -29,6 +29,13 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import mujoco
 import numpy as np
 
+from .car_glass_workpiece import (
+    build_car_glass_body_and_fixture_xml,
+    build_car_glass_mjcf_assets,
+    get_workcell_path_origin_xy,
+    get_workcell_plate_center_xy,
+    is_car_glass_workpiece,
+)
 from .config import FR3_JOINT_NAMES, WorkcellConfig
 from .fr3_kinematics_mj import (
     FR3Kinematics,
@@ -451,45 +458,74 @@ def build_fr3_rh5dg2_bottle_xml(
         )
     distractor_str = "\n".join(dist_xml)
 
-    ox, oy = float(cfg.path_origin_xy_m[0]), float(cfg.path_origin_xy_m[1])
+    use_car_glass = is_car_glass_workpiece(cfg)
+    origin_xy = get_workcell_path_origin_xy(cfg)
+    ox, oy = float(origin_xy[0]), float(origin_xy[1])
     pz = float(cfg.plate_top_z_m)
-    L1, R, L2 = float(cfg.l_leg1_m), float(cfg.l_radius_m), float(cfg.l_leg2_m)
-    yaw_p = float(np.deg2rad(float(getattr(cfg, "path_yaw_deg", 0.0))))
-    cp, sp = float(np.cos(yaw_p)), float(np.sin(yaw_p))
-    R2_p = np.array([[cp, -sp], [sp, cp]], dtype=np.float64)
 
-    def _p2w(lx: float, ly: float) -> Tuple[float, float]:
-        v = R2_p @ np.array([lx, ly], dtype=np.float64)
-        return float(ox + v[0]), float(oy + v[1])
-
-    # Test plate centered around the L-corner path, top surface EXACTLY at z = plate_top_z_m
-    plate_cx, plate_cy = _p2w(0.5 * (L1 + R), 0.5 * (R + L2))
-    plate_half_z = 0.5 * max(0.008, pz - table_z)
-    plate_center_z = pz - plate_half_z
-
-    # L-corner reference guide strip sitting flush on top of test plate (z = pz + 0.0003)
-    gz = pz + 0.0003
-    g1x, g1y = _p2w(0.5 * L1, 0.0)
-    g2x, g2y = _p2w(L1 + R, R + 0.5 * L2)
-    q_pz = f"{float(np.cos(0.5 * yaw_p)):.6f} 0 0 {float(np.sin(0.5 * yaw_p)):.6f}"
-    guide_xml = [
-        f'<geom name="lguide_1" type="box" pos="{g1x:.4f} {g1y:.4f} {gz:.4f}" quat="{q_pz}" '
-        f'size="{0.5*L1 + 0.002:.4f} 0.0036 0.00025" rgba="0.14 0.56 0.64 0.85" contype="0" conaffinity="0"/>',
-        f'<geom name="lguide_2" type="box" pos="{g2x:.4f} {g2y:.4f} {gz:.4f}" quat="{q_pz}" '
-        f'size="0.0036 {0.5*L2 + 0.002:.4f} 0.00025" rgba="0.14 0.56 0.64 0.85" contype="0" conaffinity="0"/>',
-    ]
-    for k in range(12):
-        th = -0.5 * np.pi + (k + 0.5) / 12.0 * (0.5 * np.pi)
-        gx, gy = _p2w(L1 + R * np.cos(th), R + R * np.sin(th))
-        guide_xml.append(
-            f'<geom name="lguide_arc_{k}" type="cylinder" pos="{gx:.4f} {gy:.4f} {gz:.4f}" '
-            f'size="0.0036 0.00025" rgba="0.14 0.56 0.64 0.85" contype="0" conaffinity="0"/>'
+    if use_car_glass:
+        g_center = get_workcell_plate_center_xy(cfg)
+        plate_cx, plate_cy = float(g_center[0]), float(g_center[1])
+        yaw_g = float(np.deg2rad(float(getattr(cfg, "glass_yaw_deg", 25.0))))
+        R_glass = rpy_to_rotmat(0.0, 0.0, yaw_g)
+        q_glass = rotmat_to_quat_wxyz(R_glass)
+        plate_anchor = np.array([plate_cx, plate_cy, pz], dtype=np.float64)
+        workpiece_assets_xml = build_car_glass_mjcf_assets(scale=float(getattr(cfg, "glass_scale", 1.0)))
+        workpiece_body_xml = build_car_glass_body_and_fixture_xml(
+            cfg=cfg,
+            plate_anchor=plate_anchor,
+            R_plate=R_glass,
+            plate_quat_wxyz=q_glass,
+            table_z_m=table_z,
+            conaffinity_plate=9,
         )
-    guide_str = "\n    ".join(guide_xml)
+        bead_rgb = "0.14 0.72 0.96"
+    else:
+        L1, R, L2 = float(cfg.l_leg1_m), float(cfg.l_radius_m), float(cfg.l_leg2_m)
+        yaw_p = float(np.deg2rad(float(getattr(cfg, "path_yaw_deg", 0.0))))
+        cp, sp = float(np.cos(yaw_p)), float(np.sin(yaw_p))
+        R2_p = np.array([[cp, -sp], [sp, cp]], dtype=np.float64)
+
+        def _p2w(lx: float, ly: float) -> Tuple[float, float]:
+            v = R2_p @ np.array([lx, ly], dtype=np.float64)
+            return float(ox + v[0]), float(oy + v[1])
+
+        # Test plate centered around the L-corner path, top surface EXACTLY at z = plate_top_z_m
+        plate_cx, plate_cy = _p2w(0.5 * (L1 + R), 0.5 * (R + L2))
+        plate_half_z = 0.5 * max(0.008, pz - table_z)
+        plate_center_z = pz - plate_half_z
+
+        # L-corner reference guide strip sitting flush on top of test plate (z = pz + 0.0003)
+        gz = pz + 0.0003
+        g1x, g1y = _p2w(0.5 * L1, 0.0)
+        g2x, g2y = _p2w(L1 + R, R + 0.5 * L2)
+        q_pz = f"{float(np.cos(0.5 * yaw_p)):.6f} 0 0 {float(np.sin(0.5 * yaw_p)):.6f}"
+        guide_xml = [
+            f'<geom name="lguide_1" type="box" pos="{g1x:.4f} {g1y:.4f} {gz:.4f}" quat="{q_pz}" '
+            f'size="{0.5*L1 + 0.002:.4f} 0.0036 0.00025" rgba="0.14 0.56 0.64 0.85" contype="0" conaffinity="0"/>',
+            f'<geom name="lguide_2" type="box" pos="{g2x:.4f} {g2y:.4f} {gz:.4f}" quat="{q_pz}" '
+            f'size="0.0036 {0.5*L2 + 0.002:.4f} 0.00025" rgba="0.14 0.56 0.64 0.85" contype="0" conaffinity="0"/>',
+        ]
+        for k in range(12):
+            th = -0.5 * np.pi + (k + 0.5) / 12.0 * (0.5 * np.pi)
+            gx, gy = _p2w(L1 + R * np.cos(th), R + R * np.sin(th))
+            guide_xml.append(
+                f'<geom name="lguide_arc_{k}" type="cylinder" pos="{gx:.4f} {gy:.4f} {gz:.4f}" '
+                f'size="0.0036 0.00025" rgba="0.14 0.56 0.64 0.85" contype="0" conaffinity="0"/>'
+            )
+        guide_str = "\n    ".join(guide_xml)
+        workpiece_assets_xml = ""
+        workpiece_body_xml = (
+            f'    <geom name="test_plate" type="box" pos="{plate_cx:.4f} {plate_cy:.4f} {plate_center_z:.4f}"\n'
+            f'          size="0.135 0.135 {plate_half_z:.4f}" material="plate_mat"\n'
+            f'          contype="4" conaffinity="9" friction="0.35 0.005 0.001"/>\n'
+            f'    {guide_str}'
+        )
+        bead_rgb = "0.18 0.10 0.06"
 
     bead_geoms = "\n".join(
         f'    <geom name="bead_{i}" type="ellipsoid" pos="{ox:.4f} {oy:.4f} {pz + 0.001:.4f}" '
-        f'size="0.0005 0.0005 0.0005" rgba="0.18 0.10 0.06 0.0" contype="0" conaffinity="0"/>'
+        f'size="0.0005 0.0005 0.0005" rgba="{bead_rgb} 0.0" contype="0" conaffinity="0"/>'
         for i in range(num_bead_dots)
     )
 
@@ -524,12 +560,13 @@ def build_fr3_rh5dg2_bottle_xml(
   <asset>
     <texture type="skybox" builtin="gradient" rgb1="0.90 0.93 0.96" rgb2="0.78 0.83 0.89" width="512" height="512"/>
     <texture name="grid_tex" type="2d" builtin="checker" rgb1="0.82 0.85 0.89" rgb2="0.75 0.79 0.84" width="512" height="512"/>
-    <material name="table_mat" texture="grid_tex" texrepeat="16 16" reflectance="0.05"/>
+    <material name="table_mat" texture="grid_tex" texrepeat="16 16" reflectance="{'0.0' if use_car_glass else '0.05'}" specular="{'0.04' if use_car_glass else '0.2'}"/>
     <material name="plate_mat" rgba="0.74 0.78 0.83 1" specular="0.10" shininess="0.18"/>
     <material name="ldpe_translucent" rgba="0.86 0.90 0.94 0.42" specular="0.35" shininess="0.45"/>
     <material name="ldpe_shoulder" rgba="0.82 0.87 0.92 0.62" specular="0.30" shininess="0.35"/>
     <material name="cap_white" rgba="0.94 0.95 0.97 0.95" specular="0.22" shininess="0.30"/>
     <material name="dark_liquid" rgba="0.22 0.11 0.05 0.97" specular="0.42" shininess="0.65"/>
+{workpiece_assets_xml}
 {fr3_assets}
     {hand_assets}
   </asset>
@@ -562,16 +599,13 @@ def build_fr3_rh5dg2_bottle_xml(
     <!-- contype=4, conaffinity=9 (collides with bottle=1 and FR3 links=8) -->
     <geom name="table" type="plane" pos="0.35 0 {table_z:.4f}" size="1.5 1.5 0.01" material="table_mat" contype="4" conaffinity="9"/>
 {distractor_str}
-    <geom name="test_plate" type="box" pos="{plate_cx:.4f} {plate_cy:.4f} {plate_center_z:.4f}"
-          size="0.135 0.135 {plate_half_z:.4f}" material="plate_mat"
-          contype="4" conaffinity="9" friction="0.35 0.005 0.001"/>
-    {guide_str}
+{workpiece_body_xml}
 
     <!-- Live Dynamic Liquid Stream + Impact Puddle -->
     <geom name="nozzle_stream" type="cylinder" pos="{ox:.4f} {oy:.4f} {pz + 0.004:.4f}" size="0.0016 0.003"
-          rgba="0.18 0.10 0.06 0.0" contype="0" conaffinity="0"/>
+          rgba="{bead_rgb} 0.0" contype="0" conaffinity="0"/>
     <geom name="nozzle_puddle" type="ellipsoid" pos="{ox:.4f} {oy:.4f} {pz + 0.001:.4f}" size="0.0020 0.0020 0.0012"
-          rgba="0.18 0.10 0.06 0.0" contype="0" conaffinity="0"/>
+          rgba="{bead_rgb} 0.0" contype="0" conaffinity="0"/>
 
 {bead_geoms}
 
@@ -684,7 +718,7 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
         self.n_hand_joints = len(self.hand_mapper.joint_names)
         self.n_hand_act = 7 if self.is_paxini else 13
         self.control_dt = 1.0 / float(self.cfg.policy_hz)
-        self.num_beads = 240
+        self.num_beads = 460 if is_car_glass_workpiece(self.cfg) else 240
         self._tp_renderer: Optional[mujoco.Renderer] = None
         self._palm_renderer: Optional[mujoco.Renderer] = None
         self._rgb_renderer: Optional[mujoco.Renderer] = None
@@ -905,10 +939,11 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
     def _calibrate_empty_hand_tare(self):
         """Measure empty-hand static wrench at hover weighing pose (mirrors FR3 payload tare before pickup)."""
         mujoco.mj_resetData(self.model, self.data)
+        orig_xy = get_workcell_path_origin_xy(self.cfg)
         nozzle_hover = np.array(
             [
-                self.cfg.path_origin_xy_m[0],
-                self.cfg.path_origin_xy_m[1],
+                float(orig_xy[0]),
+                float(orig_xy[1]),
                 self.cfg.plate_top_z_m + self.cfg.nozzle_clearance_m + self.cfg.weigh_lift_z_m,
             ],
             dtype=np.float64,
@@ -1052,8 +1087,9 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
         # Clear visual beads & stream
         self.bead_idx = 0
         self.last_bead_xy = np.array([-10.0, -10.0])
+        orig_xy = get_workcell_path_origin_xy(self.cfg)
         for gid in self.bead_gids:
-            self.model.geom_pos[gid] = [self.cfg.path_origin_xy_m[0], self.cfg.path_origin_xy_m[1], self.cfg.plate_top_z_m + 0.001]
+            self.model.geom_pos[gid] = [float(orig_xy[0]), float(orig_xy[1]), self.cfg.plate_top_z_m + 0.001]
             self.model.geom_size[gid] = [0.0005, 0.0005, 0.0005]
             self.model.geom_rgba[gid, 3] = 0.0
         self.model.geom_rgba[self.stream_gid, 3] = 0.0
@@ -1138,9 +1174,10 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
             # Capture initial real third-person RGB-D bottle detection!
             self.refresh_third_person_detection()
         else:
-            # Classic in-hand inverted start at L-corner origin
+            # Classic in-hand inverted start at path origin
+            orig_xy_ih = get_workcell_path_origin_xy(self.cfg)
             nozzle0 = np.array(
-                [self.cfg.path_origin_xy_m[0], self.cfg.path_origin_xy_m[1], self.cfg.plate_top_z_m + self.cfg.nozzle_clearance_m],
+                [float(orig_xy_ih[0]), float(orig_xy_ih[1]), self.cfg.plate_top_z_m + self.cfg.nozzle_clearance_m],
                 dtype=np.float64,
             )
             T_flange0 = flange_target_for_bottle_nozzle(nozzle0, self.cfg)
@@ -1749,9 +1786,9 @@ class MuJoCoFR3RH5DG2Backend(RobotBackend):
                 if self.bead_idx < self.num_beads and z_above_plate < 0.025:
                     if float(np.linalg.norm(nozzle_pos[:2] - self.last_bead_xy)) >= 0.0014:
                         gid = self.bead_gids[self.bead_idx]
-                        self.model.geom_pos[gid] = [nozzle_pos[0], nozzle_pos[1], pz + 0.0010]
+                        self.model.geom_pos[gid] = [nozzle_pos[0], nozzle_pos[1], pz + 0.0012]
                         self.model.geom_size[gid] = [r_dot, r_dot, 0.0011]
-                        self.model.geom_rgba[gid, 3] = 0.96
+                        self.model.geom_rgba[gid, 3] = 1.0
                         self.last_bead_xy = nozzle_pos[:2].copy()
                         self.bead_idx += 1
             else:
